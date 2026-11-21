@@ -1,0 +1,9 @@
+[[allowed_comments]]
+files = [
+    "src/core_placement_reinforce/problem/nettlm/tlm_simulator_evaluator.py",
+    "src/core_placement_reinforce/run/run_artifacts.py",
+]
+patterns = [
+    "# ruff: ignore[suspicious-subprocess-import]",
+    "# ruff: ignore[subprocess-without-shell-equals-true]",
+]

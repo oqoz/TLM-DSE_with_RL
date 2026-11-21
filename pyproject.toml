@@ -1,0 +1,44 @@
+[project]
+name = "core-placement-reinforce"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "contourpy>=1.0",
+    "matplotlib>=3.7",
+    "numpy>=1.24",
+    "orjson>=3.9",
+    "pyyaml>=6.0.3",
+    "rich>=14.3.3",
+    "scipy>=1.10",
+    "torch==2.10.0",
+    "torch-geometric>=2.5",
+]
+
+[project.optional-dependencies]
+video = [
+    "av>=11",
+    "opencv-python>=4.8",
+]
+
+[project.scripts]
+main = "core_placement_reinforce.run.command_line:main"
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[build-system]
+requires = ["uv_build>=0.11.31,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "ruff>=0.17.6",
+    "ty>=0.0.107",
+]

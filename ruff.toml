@@ -1,0 +1,10 @@
+line-length = 120
+
+[lint]
+preview = true
+select = ["ALL"]
+ignore = [
+    "missing-trailing-comma",
+    "missing-copyright-notice",
+    "D",
+]

@@ -1,0 +1,17 @@
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+.venv
+
+# external LLM tools
+/.serena
+presets/
+simulator/
+.systemc/
+.systemc_build/
+.cache/
+results/
+src/core_placement_reinforce/problem/nettlm/

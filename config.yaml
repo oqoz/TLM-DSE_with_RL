@@ -1,0 +1,29 @@
+baseline_dir: presets/case_A
+binary_path: simulator/sim_old
+trusted: true
+sim_mode: tlm
+output_dir: results
+sim_timeout: 300.0
+
+seed: 7
+runs: 4
+processors: 32
+
+optimizer: reinforce
+
+batch_size: 64
+num_updates: 400
+
+lr: 0.0003
+momentum: 0.9
+clip_eps: 0.1
+gspo_clip_eps: 0.02
+tapo_clip_max: 0.1
+tapo_clip_min: 0.02
+ppo_epochs: 5
+target_kl: 0.0
+grad_clip_norm: 0.0
+
+kl_delta: 0.1
+kl_delta_max: 0.4
+inner_steps: 5
