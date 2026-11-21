@@ -1,5 +1,5 @@
 baseline_dir: presets/case_A
-binary_path: simulator/sim_old
+binary_path: simulator/fast_sim
 trusted: true
 sim_mode: tlm
 output_dir: results

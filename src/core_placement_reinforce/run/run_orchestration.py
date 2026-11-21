@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import logging
 import time
-from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures import Executor, Future, ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from multiprocessing import get_context
 from pathlib import Path
 
 from core_placement_reinforce.environment.placement_environment import PlacementEnvironment
+from core_placement_reinforce.policy_optimization.policy_training_loop import DEFAULT_BATCH_SIZE, DEFAULT_UPDATE_COUNT
 from core_placement_reinforce.problem.placement_problem_interface import (
     DEFAULT_SIMULATOR_IS_TRUSTED,
     MODE_SUPPORTED_BY_UNTRUSTED_SIMULATOR,
@@ -25,6 +26,11 @@ from core_placement_reinforce.run.run_artifacts import (
     write_multi_run_summary,
 )
 from core_placement_reinforce.run.run_configuration import load_run_config, resolve_path, resolve_processor_budget
+from core_placement_reinforce.run.terminal_progress_display import (
+    PROGRESS_LOG_FILE_NAME,
+    RunProgressSource,
+    TerminalRunProgressDisplay,
+)
 from core_placement_reinforce.run.trial_runner import TrialPayload, run_trial
 from core_placement_reinforce.run_settings import read_boolean_setting, read_integer_setting
 from core_placement_reinforce.tiles.tile_list import TileList
@@ -62,23 +68,42 @@ def crashed_run_summary(run_spec: RunSpec, error: Exception) -> RunSummary:
     )
 
 
-def run_all_trials(payloads: list[TrialPayload]) -> list[RunSummary]:
-    if len(payloads) == 1:
-        try:
-            return [run_trial(payloads[0])]
-        except Exception as error:
-            logger.exception("run %03d seed %d crashed", payloads[0].run_spec.run_index, payloads[0].run_spec.seed)
-            return [crashed_run_summary(payloads[0].run_spec, error)]
+def collect_run_summaries(payloads: list[TrialPayload], futures: list[Future[RunSummary]]) -> list[RunSummary]:
     summaries: list[RunSummary] = []
-    with ProcessPoolExecutor(max_workers=len(payloads), mp_context=get_context("fork")) as executor:
-        futures: list[Future[RunSummary]] = [executor.submit(run_trial, payload) for payload in payloads]
-        for payload, future in zip(payloads, futures, strict=True):
-            try:
-                summaries.append(future.result())
-            except Exception as error:
-                logger.exception("run %03d seed %d crashed", payload.run_spec.run_index, payload.run_spec.seed)
-                summaries.append(crashed_run_summary(payload.run_spec, error))
+    for payload, future in zip(payloads, futures, strict=True):
+        try:
+            summaries.append(future.result())
+        except Exception as error:
+            logger.exception("run %03d seed %d crashed", payload.run_spec.run_index, payload.run_spec.seed)
+            summaries.append(crashed_run_summary(payload.run_spec, error))
     return summaries
+
+
+def run_all_trials(payloads: list[TrialPayload], progress_display: TerminalRunProgressDisplay) -> list[RunSummary]:
+    executor: Executor = (
+        ThreadPoolExecutor(max_workers=1)
+        if len(payloads) == 1
+        else ProcessPoolExecutor(max_workers=len(payloads), mp_context=get_context("fork"))
+    )
+    with executor:
+        futures = [executor.submit(run_trial, payload) for payload in payloads]
+        progress_display.redraw_until_done(futures)
+        return collect_run_summaries(payloads, futures)
+
+
+def build_progress_display(config: dict[str, object], run_specs: list[RunSpec]) -> TerminalRunProgressDisplay:
+    return TerminalRunProgressDisplay(
+        [
+            RunProgressSource(
+                run_index=run_spec.run_index, progress_log_path=run_spec.run_directory / PROGRESS_LOG_FILE_NAME
+            )
+            for run_spec in run_specs
+        ],
+        total_sample_count_per_run=(
+            read_integer_setting(config, "num_updates", DEFAULT_UPDATE_COUNT)
+            * read_integer_setting(config, "batch_size", DEFAULT_BATCH_SIZE)
+        ),
+    )
 
 
 def build_run_specs(batch_root: Path, base_seed: int, run_count: int) -> list[RunSpec]:
@@ -160,6 +185,7 @@ def run_from_config_path(config_path: Path) -> int:
     config = load_run_config(config_path)
     warn_when_untrusted_simulator_gets_unsupported_mode(config)
     problem_source = load_placement_problem_source(config)
+    problem_source.create_shared_evaluation_resources_before_parallel_runs()
     batch_root = create_batch_root(config, config_path)
     tile_graph = TileList.from_layer_group(problem_source.layer_group()).tile_graph
     environment = PlacementEnvironment(hardware=problem_source.hardware(), tile_graph=tile_graph)
@@ -199,7 +225,8 @@ def run_from_config_path(config_path: Path) -> int:
                 run_spec=run_specs[0],
             ),
             run_specs,
-        )
+        ),
+        build_progress_display(config, run_specs),
     )
     report_batch_results(batch_root, summaries)
     logger.info("Total time: %s", format_elapsed(time.monotonic() - started_at_monotonic_seconds))

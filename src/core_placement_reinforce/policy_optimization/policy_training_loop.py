@@ -207,15 +207,6 @@ class PolicyTrainingLoop:
                 )
                 raise RuntimeError(message)
             self.run_epoch_end_callback(epoch_log)
-            logger.info(
-                "%supdate %d/%d, loss=%.4f, best_latency=%.2f, mean_latency=%.2f",
-                self.context.log_prefix,
-                update_index,
-                self.update_count,
-                float(loss),
-                summary.current_best_latency,
-                summary.mean_latency,
-            )
 
     def run_epoch_end_callback(self, epoch_log: dict[str, object]) -> None:
         if self.context.epoch_end_callback is None:
