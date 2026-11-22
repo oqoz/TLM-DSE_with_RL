@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 TRAINING_LOG_SCHEMA_VERSION = 2
+TRAINING_LOG_FILE_NAME = "training_log.json"
 
 
 class TrainingHistory:

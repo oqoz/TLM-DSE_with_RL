@@ -16,6 +16,9 @@ from core_placement_reinforce.problem.placement_problem_interface import (
     SIMULATOR_IS_TRUSTED_SETTING_KEY,
     load_placement_problem_source,
 )
+from core_placement_reinforce.result_diagrams.best_latency_by_evaluation_plot import (
+    write_best_latency_by_evaluation_svg,
+)
 from core_placement_reinforce.run.reproducibility import configure_reproducibility
 from core_placement_reinforce.run.run_artifacts import (
     RunMetadataInputs,
@@ -157,11 +160,13 @@ def build_trial_payloads(base_payload: TrialPayload, run_specs: list[RunSpec]) -
 def report_batch_results(batch_root: Path, summaries: list[RunSummary]) -> None:
     summary_path = write_multi_run_summary(batch_root, summaries)
     global_best_directory = save_global_best(batch_root, summaries)
+    best_latency_svg_path = write_best_latency_by_evaluation_svg(batch_root, summaries)
     logger.info("Done")
     logger.info(
-        "  summary=%s global_best=%s",
+        "  summary=%s global_best=%s best_latency_svg=%s",
         format_relative_to_working_directory(summary_path),
         "-" if global_best_directory is None else format_relative_to_working_directory(global_best_directory),
+        "-" if best_latency_svg_path is None else format_relative_to_working_directory(best_latency_svg_path),
     )
 
 

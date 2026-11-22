@@ -13,6 +13,7 @@ from core_placement_reinforce.environment.placement_environment import Placement
 from core_placement_reinforce.policy_optimization.best_placement_snapshots import SNAPSHOT_FILE_NAME
 from core_placement_reinforce.policy_optimization.optimizer_registry import build_actor_and_update_rule
 from core_placement_reinforce.policy_optimization.policy_training_loop import PolicyTrainingLoop, TrainingLoopContext
+from core_placement_reinforce.policy_optimization.training_history import TRAINING_LOG_FILE_NAME
 from core_placement_reinforce.run.live_progress_log import LiveProgressLog
 from core_placement_reinforce.run.reproducibility import configure_reproducibility
 from core_placement_reinforce.run.run_artifacts import RunSpec, RunSummary, TrialMetadataInputs, write_trial_metadata
@@ -61,7 +62,7 @@ def run_trial(payload: TrialPayload) -> RunSummary:
     tile_list = TileList.from_layer_group(payload.problem_source.layer_group())
     environment = PlacementEnvironment(hardware=payload.problem_source.hardware(), tile_graph=tile_list.tile_graph)
     actor_and_update_rule = build_actor_and_update_rule(tile_list=tile_list, environment=environment, settings=config)
-    training_log_path = run_spec.run_directory / "training_log.json"
+    training_log_path = run_spec.run_directory / TRAINING_LOG_FILE_NAME
     final_best_directory: Path | None = None
     with tempfile.TemporaryDirectory(
         prefix=f"core_placement_run_{run_spec.run_index:03d}_seed_{run_spec.seed}_"
