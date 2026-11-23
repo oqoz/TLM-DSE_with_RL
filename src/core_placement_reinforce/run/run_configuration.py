@@ -37,6 +37,9 @@ ALLOWED_CONFIG_KEYS = frozenset(
         "kl_delta",
         "kl_delta_max",
         "inner_steps",
+        "same_batch_estimator",
+        "confidence_bound_standard_errors",
+        "direction_rule",
         "sim_timeout",
     }
 )
