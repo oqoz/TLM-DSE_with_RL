@@ -16,6 +16,8 @@ NETTLM_PROBLEM_SOURCE_MODULE = "core_placement_reinforce.problem.nettlm.nettlm_p
 SIMULATOR_IS_TRUSTED_SETTING_KEY = "trusted"
 DEFAULT_SIMULATOR_IS_TRUSTED = True
 MODE_SUPPORTED_BY_UNTRUSTED_SIMULATOR = "tlm"
+STOPS_ON_CACHE_MISS_SETTING_KEY = "cache_only"
+DEFAULT_STOPS_ON_CACHE_MISS = False
 
 
 @dataclass(frozen=True)

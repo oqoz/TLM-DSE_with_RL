@@ -16,6 +16,7 @@ ALLOWED_CONFIG_KEYS = frozenset(
         "baseline_dir",
         "binary_path",
         "trusted",
+        "cache_only",
         "sim_mode",
         "output_dir",
         "seed",
