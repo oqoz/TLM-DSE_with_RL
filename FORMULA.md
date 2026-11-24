@@ -4,13 +4,13 @@
 
 Commit hash of current implementation:
 
-`c1331d910c3a1c6c0e3430541c755d2631d1522b` (branch `exact-objective-fixed-radius`, from `self-normalized-split-batch-walk` at `f28b5c3`)
+`786347432feaccfbd1136fd5c0ec9d93aa1b15eb` (branch `cycle-level-latency-critic`, from `exact-objective-fixed-radius` at `4369c9a`)
 
 Brief summary and result explaination of this experiment (4-5 lines):
 
-The paper's walk with the exact objective $L$ (defaults: `importance_sampled`, `adam`, no half-batch switch, $K = 5$, no clip) with the latency schedule switched off (new switch `kl_delta_schedule: false`, ported from `placement-ratio-clip-fixed-radius` at `3c0812e`), so every update gets the fixed radius $\delta = 0.07$ (`kl_delta` $=$ `kl_delta_max` $= 0.07$) instead of $\delta_{\mathrm{sched}}$ (0.1 growing to 0.4).
-Why: on case B the fixed-radius run of `placement-ratio-clip-fixed-radius` (PPO's clipped surrogate $L^{\mathrm{clip}}$, $\varepsilon_{\mathrm{clip}} = 0.6$, same walk, $\delta = 0.07$) trapped 1/15 seeds and reached the +2% target 7,548 on 8/15 (median 16,640 evaluations), while with $\delta_{\mathrm{sched}}$ both $L^{\mathrm{clip}}$ (4 trapped, 0/15) and the exact $L$ (paper, 3 trapped, 5/15) failed. This run differs from that fixed-radius run only by the missing clip, so it tells whether the clip or the small fixed radius made the difference.
-Result (lab2, case B, seeds 1–15, 400 updates, `configs/exact_objective_fixed_radius_t2a_s1`; the clipped fixed-radius run in brackets): 2 trapped seeds, 4 at 9,540 and 15 at 9,900 [1: seed 4 at 11,490]; final best mean 7,820 [7,821]; 8/15 reached the +2% target 7,548 [8/15], median over all seeds 19,904 evaluations [16,640]; the first seven seeds to reach it took 12,224–15,104 [12,288–15,232], only the eighth differs, and seed 7 found the known best 7,400. Median best: update 40 9,600 [12,170], update 100 7,920 [7,930], update 200 7,640 [7,610]. The paper's exact walk with $\delta_{\mathrm{sched}}$ trapped 3 (4, 5, 15) and reached 5/15, so the small fixed radius, not the clip, accounts for nearly all of the gain. Unlike the clipped run's seed 4 (frozen at 12,730 from update 40 to 100), both trapped seeds kept climbing, seed 4 from 12,340 at update 100 to 9,540 at update 297 and seed 15 from 12,980 to 9,900 at update 271, and then stopped (joint entropy at update 400: 0.88 and 0.03). The walk still used the full $\delta = 0.07$ in updates 201–400 (no step in 18%), where the clipped walk's median $D$ fell to 0.028.
+The exact-objective walk of `exact-objective-fixed-radius` ($L$, Adam, $K = 5$, fixed $\delta = 0.07$, no clip) and the fast_sim PPO (joint-ratio clip $\varepsilon_{\mathrm{clip}} = 0.6$) with the new switch `latency_critic: link_load`: a critic $Q(y)$ predicts each placement's latency from its largest XY link load, the routing order and the multicast tree sharing being chosen by a posterior over the run's past evaluations, and the update uses the batch residuals $R_i - Q(y_i)$ plus $M = 1{,}024$ free samples from $\pi_{\mathrm{old}}$ scored only by the critic (a control variate: the expectation stays $J(\theta) - J(\theta_{\mathrm{old}})$, only the variance changes).
+Why: on 576 fast_sim-scored placements resampled from the logged policies of seeds 1 and 4 (updates 1–300), the critic calibrated on earlier updates left 34–80% of the within-batch reward variance (within-batch $r$ 0.65–0.82; about 100% left at convergence), the same as an event-driven packet-level model at 24 ms per placement, while a cycle-level replica of the simulator left 0.2–13% but costs 277 ms per placement, about as much as fast_sim. The user chose to run the cheapest critic and to drop the critic idea if it does not help.
+Running: lab2 REINFORCE (`configs/link_load_critic_reinforce_t2a_s1`), lab1 PPO (`configs/link_load_critic_ppo_t2a_s1`), case B, seeds 1–15. Local smoke test (case B, seed 4, 6 updates): the critic is used from update 2 on, its within-batch correlation with the simulator was 0.75–0.89 (residual variance 21–45% of the reward variance), the posterior put 0.94–1.00 on XY routing with shared tree links from update 2, and the walk still took 5 inner steps to $D = 0.07$.
 
 ## Variables
 
@@ -56,6 +56,17 @@ Write variables and their meaning/definitions here:
 | $m, v^{\mathrm{Adam}}$ | Adam's first and second moments (float64), $n$ the number of accumulations so far |
 | $\beta_1 = 0.9,\ \beta_2 = 0.999,\ \epsilon = 10^{-8}$ | Adam constants |
 | $g_\star(\theta)$ | gradient that the walk feeds to the direction rule |
+| $h = (h_{\mathrm{xy}}, h_{\mathrm{tree}})$ | critic hypothesis: X before Y or Y before X routing, and whether a multicast loads each link of its tree once or once per destination |
+| $n_f$ | flits of flow $f$: $\sum_{\text{packets}} (\lceil p/32 \rceil + 1)$ over its 512-byte packets of $p$ bytes |
+| $\ell_h(y)$ | largest link load of placement $y$ under $h$, in ns of NoC clock |
+| $\mathcal{D}_{<u}$ | all evaluated placements of the updates before $u$, with latencies $\lambda_i$ and recency weights $w_i = 2^{-\mathrm{age}_i / 640}$ (age in samples) |
+| $\hat a_h, \hat b_h, R^2_h$ | weighted least-squares slope, intercept and coefficient of determination of $\lambda_i$ on $\ell_h(y_i)$ over $\mathcal{D}_{<u}$ |
+| $P(h \mid \mathcal{D}_{<u})$ | posterior of $h$ under a uniform prior and a Zellner g-prior with $g = n_{\mathrm{eff}} = \sum_i w_i$ |
+| $Q(y)$ | critic reward, $-\sum_h P(h \mid \mathcal{D}_{<u})\,(\hat a_h \ell_h(y) + \hat b_h)$ |
+| $M$ | `latency_critic_free_samples` $= 1{,}024$ free samples $\tilde y_j \sim \pi_{\mathrm{old}}$ per update, never simulated |
+| $\tilde\rho_j(\theta)$ | importance ratio of free sample $\tilde y_j$ |
+| $\hat A^{\mathrm{res}}_i, \tilde A_j$ | scaled advantages of the batch residuals and of the free samples' critic rewards |
+| $L_{\mathrm{CV}}(\theta)$ | control-variate estimate of the same gain as $L$ |
 
 ## Formula
 
@@ -129,7 +140,26 @@ $$
 \boxed{\,\max_{\theta}\ \hat L_\star(\theta)\quad \text{subject to}\quad D(\theta) \le \delta\,}
 $$
 
-The logged `loss` is $-L(\theta_{\mathrm{new}})$ for every variant; `step_gain`, `step_gains` and `inner_gains` are $L$, and `step_estimator_gain`, `step_estimator_gains` and `inner_estimator_gains` are $\hat L_\star$.
+With `latency_critic: link_load` (this branch) the walk maximizes, from update 2 on, the control-variate estimate instead of $L$:
+
+$$
+\ell_h(y) = \tau_{\mathrm{NoC}}\,\max_{e}\ \sum_f n_f\,\big|\{\,e \in \mathcal{T}_{f,h}(y)\,\}\big|,\qquad
+\log P(h \mid \mathcal{D}_{<u}) = \mathrm{const} - \frac{n_{\mathrm{eff}} - 1}{2}\log\!\big(1 + n_{\mathrm{eff}}\,(1 - R^2_h)\big),\qquad
+Q(y) = -\sum_h P(h \mid \mathcal{D}_{<u})\big(\hat a_h\,\ell_h(y) + \hat b_h\big)
+$$
+
+where $\mathcal{T}_{f,h}(y)$ is flow $f$'s XY (or YX) multicast tree, counted once per link when $h_{\mathrm{tree}}$ and once per destination path otherwise, and
+
+$$
+\boxed{\,L_{\mathrm{CV}}(\theta) = \frac{1}{B}\sum_{i=1}^{B}\rho_i(\theta)\,\hat A^{\mathrm{res}}_i + \frac{1}{M}\sum_{j=1}^{M}\tilde\rho_j(\theta)\,\tilde A_j,\qquad
+\hat A^{\mathrm{res}}_i = \frac{(R_i - Q(y_i)) - \overline{(R - Q)}}{s},\qquad \tilde A_j = \frac{Q(\tilde y_j) - \overline{Q(\tilde y)}}{s}\,}
+$$
+
+The critic is fitted on $\mathcal{D}_{<u}$ only, so $Q$ does not depend on the current batch and $\mathbb{E}[L_{\mathrm{CV}}(\theta)] = \mathbb{E}[L(\theta)]$: the term over the batch carries what the critic misses and the free-sample term carries the critic's own landscape with $M \gg B$ samples. $D$ is still taken over the $B$ evaluated samples only. In update 1 (no data yet) the walk uses $L$.
+
+PPO with the same switch minimizes $-\frac{1}{B}\sum_i \min(\rho_i A_i, \operatorname{clip}(\rho_i, 1 \pm \varepsilon) A_i) - \frac{1}{M}\sum_j \min(\tilde\rho_j \tilde A_j, \operatorname{clip}(\tilde\rho_j, 1 \pm \varepsilon)\tilde A_j)$ over its 5 epochs, with $A_i$ and $\tilde A_j$ as above but divided by the batch reward standard deviation instead of $s$; `approx_kl` is measured on the batch only.
+
+The logged `loss` is $-L(\theta_{\mathrm{new}})$ for every variant (with the critic, $-L_{\mathrm{CV}}$); `step_gain`, `step_gains` and `inner_gains` are $L$, and `step_estimator_gain`, `step_estimator_gains` and `inner_estimator_gains` are $\hat L_\star$.
 
 ### Optimizer
 
@@ -141,6 +171,8 @@ Show every relationship between Objective function and Optimizer.
 $$
 g_\star(\theta) = \sum_{i=1}^{B} \omega_i(\theta)\, \nabla_\theta \log \pi_\theta(y_i) = \frac{B}{B-1}\,\nabla_\theta \hat L_\star(\theta)
 $$
+
+With the critic the gradient covers the batch and the free samples with $\omega_i = \rho_i \hat A^{\mathrm{res}}_i / (B-1)$ and $\tilde\omega_j = \tilde\rho_j \tilde A_j / (M-1)$.
 
 $$
 \omega_i^{\mathrm{IS}} = \frac{\rho_i \hat A_i}{B-1},\qquad
