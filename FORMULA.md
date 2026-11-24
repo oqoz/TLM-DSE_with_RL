@@ -4,13 +4,13 @@
 
 Commit hash of current implementation:
 
-`657f9e0fa69aaf139f445f2c48b6bb4a53f61195` (branch `exact-objective-estimators-and-natural-direction`, from `main` at `9f5cdb3`)
+`b1f992669ed8d8156e86f4cdafa1ced712a740b5` (branch `self-normalized-split-batch-walk`, from `exact-objective-estimators-and-natural-direction` at `32b3a94`)
 
 Brief summary and result explaination of this experiment (4-5 lines):
 
-The paper's REINFORCE walk (exact importance-sampled objective $L$, chain-rule KL radius $\delta_{\mathrm{sched}}$ from 0.1 up to 0.4, $K = 5$, fraction line search, no clip) with three selectable changes that keep the exact objective and change only how one batch's estimate steers the walk: (A) `same_batch_estimator: self_normalized`, the self-normalized estimate $\hat L_{\mathrm{SN}}$; (B) `same_batch_estimator: lower_confidence_bound`, $\hat L_{\mathrm{LCB}} = L - c\,\widehat{\mathrm{SE}}$ with $c = 1$; (C) `direction_rule: exact_natural_gradient`, the exact Fisher direction in place of Adam. A and B use their estimate for the Adam direction, the line-search choice $f^\star$ and the stop rule; C keeps $L$.
-Why: at the same per-update KL the exact $L$ trapped case-B seeds that PPO's clip freed (original MEMO §30, radius cap 0.1, seeds 4, 5, 15: 0/3 freed; clip with fixed radius 0.07: 2/3), and the mirror-tile check showed that the difference is the direction in which matmul 0–5 move from the same lean at update 20 (exact $L$ brought back 1 of 10 leaning seeds, clip with a small step 7 of 8), not tiles being ignored, while the effective sample ratio at equal KL was the same with or without the clip (0.75–0.77 at $D = 0.1$).
-Results, fast_sim, 15 seeds × 400 updates of 64 per case, evaluations to the +2% target as the median over all 15 seeds (paper REINFORCE in brackets): (A) self-normalized: case B 2 trapped (4, 5 at 12,870 and 11,380 ns) [3: 4, 5, 15], mean best 8,147 [8,063], 7/15 reached 7,548 [5/15], median best 8,550 ns at update 40 [8,630]; case A 0 trapped, 15/15, 4,672 evaluations [4,736]; case C 0 trapped, 10/15, 10,816 [10,752]. The walk still used the full radius in updates 1–200 and $\hat L_{\mathrm{SN}}$ stayed at 0.96–1.02 of $L$, so within $D \le 0.4$ the bound never saturated: A behaves as the paper's REINFORCE. (B) confidence bound: case B 3 trapped (4, 5, 9), 2/15; case A 14/15, 4,672; case C 5/15, >25,600 [10,752]: worse. (C) exact natural gradient: 4, 1 and 3 seeds crashed on cases B, A and C (a line-search candidate drove $\sigma$ to $\infty$ or to values the Normal rejects; likely cause, not verified: near-singular Fisher blocks under the plain pseudo-inverse give components along which $D$ barely rises, so the bracket keeps doubling the step), and on case B 50–73% of the updates after update 20 took no step; 10, 11 and 6 seeds trapped, 0–1/15 reached. This implementation of C is numerically unusable, so it does not test the natural direction itself.
+Variant A of the parent branch (exact objective, self-normalized estimate $\hat L_{\mathrm{SN}}$, Adam direction, $\delta_{\mathrm{sched}}$ from 0.1 up to 0.4, $K = 5$, no clip) with the new switch `alternating_half_batch_walk: true`: the batch is cut into two fixed halves $H_0$ (first $\lfloor B/2 \rfloor$ samples) and $H_1$ (the rest); inner step $k$ takes its gradient, and Adam's moment update, from $H_{k \bmod 2}$ only, and chooses $f^\star$ and decides to stop by $\hat L_{\mathrm{SN}}$ on the other half $H_{(k+1) \bmod 2}$. $\hat A_i$ and $D$ still use the whole batch.
+Why: on the parent branch A kept the paper's speed on cases A and C (4,672 and 10,816 evaluations) but still walked to the radius end in updates 1–200 and still trapped seeds 4 and 5 on case B; with the same batch choosing and judging the step, the judged gain is highest at the radius end by construction (original MEMO §32: 99–100% of updates 1–50). Judging on the half that did not choose the direction should stop the walk when the step only fits a few samples of the other half, and the alternation keeps a sample that has just been fitted from choosing the next direction.
+Running on lab2: case B, seeds 1–15 (`configs/self_normalized_split_batch_walk_t2a_s1`). Local smoke test (case B, seed 4, batch 64, 5 updates): 4 of 5 updates took 5 inner steps to the full $\delta_{\mathrm{sched}} = 0.1$, update 3 took no step (the held-out half's $\hat L_{\mathrm{SN}}$ fell at all four fractions), and each half's judged $\hat L_{\mathrm{SN}}$ rose step by step (update 1: $H_1$ −0.026 → 0.191 → 0.332, $H_0$ 0.376 → 0.485). With the switch off, the first 5 updates follow the parent branch's lab run of seed 4 (same batches and latencies; gains equal to $10^{-6}$, the lab and local floating point differ).
 
 ## Variables
 
@@ -42,7 +42,9 @@ Write variables and their meaning/definitions here:
 | $v_i(\theta) = \rho_i \hat A_i$ | sample $i$'s term of $L$; $\bar v = L$ is their mean and $S_v$ their sample standard deviation |
 | $c$ | `confidence_bound_standard_errors` $= 1$ |
 | $\hat L_{\mathrm{LCB}}(\theta)$ | lower confidence bound on the same gain (B) |
-| $\hat L_\star(\theta)$ | the estimate chosen by `same_batch_estimator`: $L$ (`importance_sampled`, default and C), $\hat L_{\mathrm{SN}}$ or $\hat L_{\mathrm{LCB}}$ |
+| $\hat L_\star(\theta)$ | the estimate chosen by `same_batch_estimator`: $L$ (`importance_sampled`, default and C), $\hat L_{\mathrm{SN}}$ or $\hat L_{\mathrm{LCB}}$; $\hat L_\star^{H}$ is the same estimate over the samples of $H$ only |
+| $H_0, H_1$ | the two fixed halves of the batch, $H_0 = \{1, \dots, \lfloor B/2 \rfloor\}$, $H_1$ the rest (`alternating_half_batch_walk: true`); without the switch $H_0 = H_1 =$ the whole batch |
+| $P_k, Q_k$ | the half that sets inner step $k$'s direction, $H_{k \bmod 2}$, and the half that judges it, $H_{(k+1) \bmod 2}$ |
 | $\omega_i(\theta)$ | gradient weight of sample $i$ |
 | $D(\theta)$ | chain-rule KL from $\pi_{\mathrm{old}}$ to $\pi_\theta$ on the batch |
 | $\mathcal{I}_t(\theta) \in \mathbb{R}^{4\times4}$ | Fisher block of tile $t$ on the batch |
@@ -148,7 +150,9 @@ $$
 
 At $\theta_{\mathrm{old}}$, $\omega^{\mathrm{SN}} = \omega^{\mathrm{IS}} = \hat A_i/(B-1)$, the paper's leave-one-out gradient. Inside the walk $\omega_i^{\mathrm{IS}}$ grows with $\rho_i$ without limit, so a sample that has already risen gets more weight in the next inner step; $\omega_i^{\mathrm{SN}}$ shrinks to zero as $\hat L_{\mathrm{SN}}$ approaches $\hat A_i$, so the samples that are better than the current weighted mean and have not yet risen take over; $\omega_i^{\mathrm{LCB}}$ subtracts a term that grows with how far $v_i$ sits above the mean, so raising the samples that already dominate $L$ is penalised. The factor $\frac{B}{B-1}$ is the leave-one-out baseline form. The weights were checked against autograd (error $\le 3 \times 10^{-17}$).
 
-**2a. Adam direction (`direction_rule: adam`, A and B).** Every inner step folds $g_\star$ into Adam's moments (float64) and steps along
+With `alternating_half_batch_walk: true`, inner step $k$ uses only its direction half: $g_\star^{P_k} = \sum_{i \in P_k} \omega_i^{P_k} \nabla_\theta\log\pi_\theta(y_i)$, where $\omega^{P_k}$ is the same formula with $B$ replaced by $|P_k|$ and the sums (and $\hat L_\star$, $\tilde w$) taken over $P_k$; the samples of $Q_k$ get weight 0.
+
+**2a. Adam direction (`direction_rule: adam`, A and B).** Every inner step folds $g_\star$ (with the switch, $g_\star^{P_k}$) into Adam's moments (float64) and steps along
 
 $$
 m \leftarrow \beta_1 m + (1-\beta_1)\, g_\star,\qquad
@@ -192,23 +196,23 @@ q = \frac{\frac{1}{W}\sum_{k=u-W+1}^{u} \bar\ell_k}{\frac{1}{W}\sum_{k=u-2W+1}^{
 \boxed{\,\delta = \delta_{\mathrm{sched}}\,}
 $$
 
-**4. Inner walk on the same batch.** With $\Delta = \delta / K$, $\theta_0 = \theta_{\mathrm{old}}$, $D_0 = 0$, $\hat L_{\star,0} = \hat L_\star(\theta_{\mathrm{old}})$, for $k = 0, \dots, K-1$:
+**4. Inner walk on the same batch.** With $\Delta = \delta / K$, $\theta_0 = \theta_{\mathrm{old}}$, $D_0 = 0$, for $k = 0, \dots, K-1$ (without the switch $P_k = Q_k =$ the whole batch):
 
 $$
-d_k = \text{direction (2a or 2b) at } \theta_k,\qquad
+d_k = \text{direction (2a or 2b) at } \theta_k \text{ from } g_\star^{P_k},\qquad
 \alpha_f = \max\{\alpha \ge 0 : D(\theta_k + \alpha d_k) \le k\Delta + f\Delta\},\quad f \in \{\tfrac18, \tfrac14, \tfrac12, 1\}
 $$
 
 $$
-f^\star = \arg\max_f \hat L_\star(\theta_k + \alpha_f d_k),\qquad
-\theta_{k+1} = \theta_k + \alpha_{f^\star} d_k\quad \text{if } \hat L_\star(\theta_k + \alpha_{f^\star} d_k) > \hat L_{\star,k},\ \text{otherwise stop}
+\boxed{\,f^\star = \arg\max_f \hat L_\star^{Q_k}(\theta_k + \alpha_f d_k),\qquad
+\theta_{k+1} = \theta_k + \alpha_{f^\star} d_k\quad \text{if } \hat L_\star^{Q_k}(\theta_k + \alpha_{f^\star} d_k) > \hat L_\star^{Q_k}(\theta_k),\ \text{otherwise stop}\,}
 $$
 
-and $\hat L_{\star,k+1} = \hat L_\star(\theta_{k+1})$, $D_{k+1} = D(\theta_{k+1})$. Ties in $f^\star$ go to the smallest $f$. Each $\alpha_f$ is found by doubling or halving from a guess and then bisecting to a relative tolerance of $10^{-3}$, so $D$ meets its target exactly up to that tolerance; the guess for $f = 1$ comes from a probe step of norm $10^{-2}$ assuming $D$ grows with $\alpha^2$, and the guess for $f < 1$ is $\alpha_1\sqrt{f}$. The walk also stops when $d_k = 0$ or $d_k$ is not finite.
+and $D_{k+1} = D(\theta_{k+1})$; $\hat L_\star^{H}(\theta_0)$ is the estimate at $\rho = 1$ (for $\hat L_{\mathrm{SN}}$ the mean of $\hat A$ over $H$, not 0 for a half). With the switch the direction of step $k$ never comes from the samples that judged step $k-1$'s choice, and the samples that judge step $k$ did not shape its direction. Ties in $f^\star$ go to the smallest $f$. Each $\alpha_f$ is found by doubling or halving from a guess and then bisecting to a relative tolerance of $10^{-3}$, so $D$ meets its target exactly up to that tolerance; the guess for $f = 1$ comes from a probe step of norm $10^{-2}$ assuming $D$ grows with $\alpha^2$, and the guess for $f < 1$ is $\alpha_1\sqrt{f}$. The walk also stops when $d_k = 0$ or $d_k$ is not finite.
 
-**5. Result.** $\theta_{\mathrm{new}}$ is the last accepted $\theta_k$. By construction $D(\theta_{\mathrm{new}}) \le \delta$ and $\hat L_\star(\theta_{\mathrm{new}}) > \hat L_\star(\theta_{\mathrm{old}})$ whenever a step was taken:
+**5. Result.** $\theta_{\mathrm{new}}$ is the last accepted $\theta_k$. By construction $D(\theta_{\mathrm{new}}) \le \delta$, and every accepted step raised the estimate on the half that judged it:
 
-- the objective $\hat L_\star$ chooses the direction (through $g_\star = \frac{B}{B-1}\nabla_\theta \hat L_\star$ fed to Adam or to the exact natural gradient) and the length (through $f^\star = \arg\max_f \hat L_\star$ and the stop rule);
+- the objective $\hat L_\star$ chooses the direction (through $g_\star^{P_k} \propto \nabla_\theta \hat L_\star^{P_k}$ fed to Adam or to the exact natural gradient) and the length (through $f^\star = \arg\max_f \hat L_\star^{Q_k}$ and the stop rule), on different halves when the switch is on;
 - the constraint $D \le \delta = \delta_{\mathrm{sched}}$ bounds the length, and the natural direction of C measures the direction in the same KL;
-- with the defaults (`importance_sampled`, `adam`) the walk is the paper's REINFORCE (only the stop threshold of the first inner step is the computed $\hat L_\star(\theta_{\mathrm{old}}) = \bar A$ instead of the constant 0);
+- with the defaults (`importance_sampled`, `adam`, no switch) the walk is the paper's REINFORCE (only the stop threshold of the first inner step is the computed $\hat L_\star(\theta_{\mathrm{old}}) = \bar A$ instead of the constant 0);
 - the next batch is sampled from $\pi_{\theta_{\mathrm{new}}}$, which becomes the next $\pi_{\mathrm{old}}$.
