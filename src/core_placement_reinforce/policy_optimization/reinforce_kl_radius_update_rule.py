@@ -43,6 +43,8 @@ BISECTION_ITERATION_LIMIT = 40
 BISECTION_RELATIVE_TOLERANCE = 1.0e-3
 DEFAULT_KL_DELTA = 0.1
 DEFAULT_KL_DELTA_MAXIMUM = 0.1
+KL_DELTA_SCHEDULE_SETTING_KEY = "kl_delta_schedule"
+DEFAULT_ADAPTS_KL_DELTA_TO_MEAN_LATENCY = True
 DEFAULT_INNER_STEP_COUNT = 1
 MINIMUM_SAMPLES_FOR_LEAVE_ONE_OUT = 2
 DEFAULT_BATCH_SIZE = 64
@@ -381,6 +383,9 @@ class ReinforceKlRadiusUpdateRule:
         self.update_count = read_integer_setting(settings, "num_updates", DEFAULT_UPDATE_COUNT)
         self.kl_delta = read_float_setting(settings, "kl_delta", DEFAULT_KL_DELTA)
         self.kl_delta_maximum = read_float_setting(settings, "kl_delta_max", DEFAULT_KL_DELTA_MAXIMUM)
+        self.adapts_kl_delta_to_mean_latency = read_boolean_setting(
+            settings, KL_DELTA_SCHEDULE_SETTING_KEY, default=DEFAULT_ADAPTS_KL_DELTA_TO_MEAN_LATENCY
+        )
         self.inner_step_count = read_integer_setting(settings, "inner_steps", DEFAULT_INNER_STEP_COUNT)
         if self.inner_step_count < 1:
             message = f"inner_steps must be at least 1, got {self.inner_step_count}"
@@ -421,6 +426,7 @@ class ReinforceKlRadiusUpdateRule:
             "optimizer": "reinforce",
             "kl_delta": self.kl_delta,
             "kl_delta_max": self.kl_delta_maximum,
+            KL_DELTA_SCHEDULE_SETTING_KEY: self.adapts_kl_delta_to_mean_latency,
             "inner_steps": self.inner_step_count,
             SAME_BATCH_ESTIMATOR_SETTING_KEY: self.same_batch_estimator,
             CONFIDENCE_BOUND_STANDARD_ERRORS_SETTING_KEY: self.confidence_bound_standard_errors,
@@ -670,6 +676,8 @@ class ReinforceKlRadiusUpdateRule:
         recent_mean = sum(self.mean_latencies[-window:]) / window
         earlier_mean = sum(self.mean_latencies[-2 * window : -window]) / window
         ratio = recent_mean / earlier_mean
+        if not self.adapts_kl_delta_to_mean_latency:
+            return ratio
         if ratio < IMPROVED_MEAN_LATENCY_RATIO:
             self.delta = min(self.delta * DELTA_GROWTH_FACTOR, self.kl_delta_maximum)
         elif ratio >= 1.0:

@@ -36,6 +36,7 @@ ALLOWED_CONFIG_KEYS = frozenset(
         "grad_clip_norm",
         "kl_delta",
         "kl_delta_max",
+        "kl_delta_schedule",
         "inner_steps",
         "same_batch_estimator",
         "confidence_bound_standard_errors",
