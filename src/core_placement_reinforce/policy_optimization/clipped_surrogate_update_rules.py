@@ -38,10 +38,6 @@ def per_step_clipped_objective(ratio: torch.Tensor, advantage: torch.Tensor, cli
     return torch.min(unclipped, clipped)
 
 
-def per_step_clipped_surrogate(ratio: torch.Tensor, advantage: torch.Tensor, clip_epsilon: float) -> torch.Tensor:
-    return -per_step_clipped_objective(ratio, advantage, clip_epsilon).mean()
-
-
 def critic_weighted_loss(elementwise_objective: torch.Tensor, samples: CriticSamples) -> torch.Tensor:
     if not samples.has_free_samples:
         return -elementwise_objective.mean()

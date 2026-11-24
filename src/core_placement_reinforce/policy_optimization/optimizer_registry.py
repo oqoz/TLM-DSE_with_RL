@@ -16,6 +16,7 @@ from core_placement_reinforce.policy_optimization.clipped_surrogate_update_rules
 )
 from core_placement_reinforce.policy_optimization.prior_work_per_axis_update_rule import (
     PriorWorkPerAxisUpdateRule,
+    SequentialActorAxisProbabilities,
     SequentialSamplerWithAxisCells,
 )
 from core_placement_reinforce.policy_optimization.reinforce_kl_radius_update_rule import ReinforceKlRadiusUpdateRule
@@ -97,18 +98,31 @@ def build_sequential_update_rule(
     environment: PlacementEnvironment,
 ) -> PolicyUpdateRule:
     algorithm_name = choice.algorithm_name
-    sample_batch = (
-        SequentialSamplerWithAxisCells(actor).sample_batch
-        if algorithm_name == PRIOR_WORK_SEQUENTIAL_OPTIMIZER_NAME
-        else actor.sample_batch
-    )
+    if algorithm_name == PRIOR_WORK_SEQUENTIAL_OPTIMIZER_NAME:
+        axis_actor = SequentialActorAxisProbabilities(actor)
+        sample_batch = SequentialSamplerWithAxisCells(axis_actor).sample_batch
+        return PriorWorkPerAxisUpdateRule(
+            optimizer_name=PRIOR_WORK_SEQUENTIAL_OPTIMIZER_NAME,
+            actor=axis_actor,
+            sample_batch=sample_batch,
+            settings=settings,
+            critic=build_critic(
+                choice,
+                CriticInputs(
+                    settings=settings,
+                    environment=environment,
+                    compute_tile_names_in_step_order=actor.compute_tile_names_in_step_order,
+                    sample_free_rollout=sample_batch,
+                ),
+            ),
+        )
     critic = build_critic(
         choice,
         CriticInputs(
             settings=settings,
             environment=environment,
             compute_tile_names_in_step_order=actor.compute_tile_names_in_step_order,
-            sample_free_rollout=sample_batch,
+            sample_free_rollout=actor.sample_batch,
         ),
     )
     if algorithm_name == "grpo":
@@ -119,15 +133,7 @@ def build_sequential_update_rule(
         return GroupSequencePolicyOptimizationRule(
             actor, settings, critic, use_trajectory_prefix_ratio=algorithm_name == "tapo"
         )
-    if algorithm_name == "reinforce":
-        return ReinforceKlRadiusUpdateRule(actor, settings, critic)
-    return PriorWorkPerAxisUpdateRule(
-        optimizer_name=PRIOR_WORK_SEQUENTIAL_OPTIMIZER_NAME,
-        actor=actor,
-        sample_batch=sample_batch,
-        settings=settings,
-        critic=critic,
-    )
+    return ReinforceKlRadiusUpdateRule(actor, settings, critic)
 
 
 def build_actor_and_update_rule(

@@ -63,10 +63,6 @@ def warn_and_drop_non_finite_rewards(rollout: RolloutBatch, rewards: torch.Tenso
     return rollout.select_samples(finite_reward_mask), rewards[finite_reward_mask]
 
 
-def group_z_scored_rewards(rewards: torch.Tensor) -> torch.Tensor:
-    return (rewards - rewards.mean()) / (rewards.std(unbiased=False) + STANDARD_DEVIATION_EPSILON)
-
-
 def run_inner_epochs(
     *,
     step_optimizer: torch.optim.Optimizer,

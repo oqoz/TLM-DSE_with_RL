@@ -6,6 +6,11 @@ from typing import TYPE_CHECKING, Protocol, cast
 
 import torch
 
+from core_placement_reinforce.actors.tile_step_order import core_block_centre
+from core_placement_reinforce.policy_network.prior_work_graph_network import (
+    axis_softmax_of_densities,
+    normalized_axis,
+)
 from core_placement_reinforce.policy_optimization.adam_step_optimizer import build_adam_step_optimizer
 from core_placement_reinforce.policy_optimization.clipped_inner_epochs import (
     STANDARD_DEVIATION_EPSILON,
@@ -34,6 +39,7 @@ PRIOR_WORK_DEFAULT_INNER_EPOCH_COUNT = 16
 REWARD_CLAMP_IN_STANDARD_DEVIATIONS = 10.0
 AXIS_PROBABILITY_FLOOR = 1.0e-8
 MINIMUM_SAMPLES_FOR_UNBIASED_STANDARD_DEVIATION = 2
+HALF_CELL = 0.5
 
 
 class AxisProbabilityActor(Protocol):
@@ -78,16 +84,48 @@ def core_cells_of_router_ids(core_router_ids: list[int], grid_column_count: int)
     return torch.stack([routers % grid_column_count, routers // grid_column_count], dim=1)
 
 
-class SequentialSamplerWithAxisCells:
+class SequentialActorAxisProbabilities:
     def __init__(self, actor: SequentialMaskedActor) -> None:
         self.actor = actor
-        self.core_cells = core_cells_of_router_ids(actor.core_router_ids, actor.grid_column_count)
+        self.core_block_centre = core_block_centre(actor.core_router_ids, actor.grid_column_count)
+        self.grid_axis_x = normalized_axis(actor.grid_column_count)
+        self.grid_axis_y = normalized_axis(actor.grid_row_count)
+
+    def axis_probabilities(self) -> tuple[torch.Tensor, torch.Tensor]:
+        distribution = self.actor.router_scoring_network.tile_distribution_network.compute_tile_distribution(
+            self.actor.tile_features
+        )
+        location = distribution.loc
+        scale = distribution.scale
+        probabilities: list[torch.Tensor] = []
+        for axis, cell_count, grid_axis in (
+            (0, self.actor.grid_column_count, self.grid_axis_x),
+            (1, self.actor.grid_row_count, self.grid_axis_y),
+        ):
+            half_span = max((cell_count - 1) / 2.0, HALF_CELL)
+            offset = self.core_block_centre[axis] - (cell_count - 1) / 2.0
+            axis_location = (location[:, axis] + offset) / half_span
+            axis_scale = scale[:, axis] / half_span
+            probabilities.append(axis_softmax_of_densities(axis_location, axis_scale, grid_axis))
+        return probabilities[0], probabilities[1]
+
+    def distribution_parameters(self) -> dict[str, dict[str, object]]:
+        return self.actor.distribution_parameters()
+
+    def parameters(self) -> Iterator[torch.nn.Parameter]:
+        return self.actor.parameters()
+
+
+class SequentialSamplerWithAxisCells:
+    def __init__(self, axis_actor: SequentialActorAxisProbabilities) -> None:
+        self.axis_actor = axis_actor
+        self.core_cells = core_cells_of_router_ids(axis_actor.actor.core_router_ids, axis_actor.actor.grid_column_count)
 
     def sample_batch(self, batch_size: int) -> RolloutBatch:
-        rollout = self.actor.sample_batch(batch_size)
+        rollout = self.axis_actor.actor.sample_batch(batch_size)
         axis_cells = self.core_cells[rollout.core_action_indices]
         with torch.no_grad():
-            old_axis_probabilities = axis_probabilities_at_cells(self.actor, axis_cells)
+            old_axis_probabilities = axis_probabilities_at_cells(self.axis_actor, axis_cells)
         return replace(rollout, axis_cells=axis_cells, old_axis_probabilities=old_axis_probabilities)
 
 

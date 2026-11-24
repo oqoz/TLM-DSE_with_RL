@@ -75,10 +75,6 @@ class LatencyCriticProblemData:
     def router_count(self) -> int:
         return self.grid_column_count * self.grid_row_count
 
-    @property
-    def entity_count(self) -> int:
-        return self.compute_tile_count + len(self.fixed_entity_router_ids)
-
     def entity_routers_for_core_action_indices(
         self, core_action_indices: npt.NDArray[np.int64]
     ) -> npt.NDArray[np.int64]:
