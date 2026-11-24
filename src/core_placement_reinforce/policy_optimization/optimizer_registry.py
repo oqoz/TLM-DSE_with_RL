@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from core_placement_reinforce.actors.prior_work_relocation_actor import PriorWorkRelocationActor
 from core_placement_reinforce.actors.sequential_masked_actor import SequentialMaskedActor
+from core_placement_reinforce.latency_critic.latency_critic_problem_data import build_latency_critic_problem_data
+from core_placement_reinforce.latency_critic.link_load_critic import LinkLoadLatencyCritic
 from core_placement_reinforce.policy_optimization.clipped_surrogate_update_rules import (
     GroupRelativePolicyOptimizationRule,
     GroupSequencePolicyOptimizationRule,
@@ -25,6 +28,10 @@ if TYPE_CHECKING:
     from core_placement_reinforce.tiles.tile_list import TileList
 
 DEFAULT_OPTIMIZER_NAME = "gspo"
+LATENCY_CRITIC_SETTING_KEY = "latency_critic"
+NO_LATENCY_CRITIC = "none"
+LINK_LOAD_LATENCY_CRITIC = "link_load"
+OPTIMIZERS_WITH_LATENCY_CRITIC = frozenset({"ppo", "reinforce"})
 PRIOR_WORK_OPTIMIZER_NAME = "prior_work"
 PRIOR_WORK_SEQUENTIAL_OPTIMIZER_NAME = "prior_work_sequential"
 OPTIMIZER_NAMES = frozenset(
@@ -42,19 +49,44 @@ def read_optimizer_name(settings: Mapping[str, object]) -> str:
     return read_string_setting(settings, "optimizer", DEFAULT_OPTIMIZER_NAME).strip().lower()
 
 
+def build_latency_critic(
+    settings: Mapping[str, object], environment: PlacementEnvironment, actor: SequentialMaskedActor
+) -> LinkLoadLatencyCritic | None:
+    critic_name = read_string_setting(settings, LATENCY_CRITIC_SETTING_KEY, NO_LATENCY_CRITIC)
+    if critic_name == NO_LATENCY_CRITIC:
+        return None
+    if critic_name != LINK_LOAD_LATENCY_CRITIC:
+        message = f"latency_critic must be {NO_LATENCY_CRITIC!r} or {LINK_LOAD_LATENCY_CRITIC!r}, got {critic_name!r}"
+        raise ValueError(message)
+    return LinkLoadLatencyCritic(
+        build_latency_critic_problem_data(
+            case_directory=Path(str(settings["baseline_dir"])),
+            tile_graph=environment.tile_graph,
+            compute_tile_names_in_step_order=actor.compute_tile_names_in_step_order,
+            core_router_ids=environment.core_router_ids,
+        )
+    )
+
+
 def build_sequential_update_rule(
-    optimizer_name: str, actor: SequentialMaskedActor, settings: Mapping[str, object]
+    optimizer_name: str,
+    actor: SequentialMaskedActor,
+    settings: Mapping[str, object],
+    latency_critic: LinkLoadLatencyCritic | None,
 ) -> PolicyUpdateRule:
+    if latency_critic is not None and optimizer_name not in OPTIMIZERS_WITH_LATENCY_CRITIC:
+        message = f"latency_critic is implemented for {sorted(OPTIMIZERS_WITH_LATENCY_CRITIC)}, not {optimizer_name!r}"
+        raise ValueError(message)
     if optimizer_name == "grpo":
         return GroupRelativePolicyOptimizationRule(actor, settings)
     if optimizer_name == "ppo":
-        return ProximalPolicyOptimizationRule(actor, settings)
+        return ProximalPolicyOptimizationRule(actor, settings, latency_critic)
     if optimizer_name in {"gspo", "tapo"}:
         return GroupSequencePolicyOptimizationRule(
             actor, settings, use_trajectory_prefix_ratio=optimizer_name == "tapo"
         )
     if optimizer_name == "reinforce":
-        return ReinforceKlRadiusUpdateRule(actor, settings)
+        return ReinforceKlRadiusUpdateRule(actor, settings, latency_critic)
     return PriorWorkPerAxisUpdateRule(
         optimizer_name=PRIOR_WORK_SEQUENTIAL_OPTIMIZER_NAME,
         actor=actor,
@@ -96,5 +128,7 @@ def build_actor_and_update_rule(
     )
     return ActorAndUpdateRule(
         actor=sequential_actor,
-        update_rule=build_sequential_update_rule(optimizer_name, sequential_actor, settings),
+        update_rule=build_sequential_update_rule(
+            optimizer_name, sequential_actor, settings, build_latency_critic(settings, environment, sequential_actor)
+        ),
     )
