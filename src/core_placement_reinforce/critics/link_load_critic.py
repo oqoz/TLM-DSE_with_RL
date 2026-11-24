@@ -5,14 +5,23 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import numpy as np
+import torch
 from numba import njit
 
-from core_placement_reinforce.latency_critic.hypothesis_posterior import HypothesisPosterior, hypothesis_posterior
+from core_placement_reinforce.critics.hypothesis_posterior import HypothesisPosterior, hypothesis_posterior
+from core_placement_reinforce.critics.placement_critic import (
+    CriticSamples,
+    centred_and_scaled,
+    concatenate_rollouts,
+    evaluated_samples_only,
+)
 
 if TYPE_CHECKING:
     import numpy.typing as npt
 
-    from core_placement_reinforce.latency_critic.latency_critic_problem_data import LatencyCriticProblemData
+    from core_placement_reinforce.actors.rollout_batch import RolloutBatch
+    from core_placement_reinforce.critics.latency_critic_problem_data import LatencyCriticProblemData
+    from core_placement_reinforce.critics.placement_critic import RolloutSampler
 
     IntegerArray = npt.NDArray[np.int64]
     FloatArray = npt.NDArray[np.float64]
@@ -30,6 +39,8 @@ PACKET_PAYLOAD_BYTES = 512
 FLIT_PAYLOAD_BYTES = 32
 RECENCY_HALF_LIFE_SAMPLES = 640.0
 LINK_LOAD_HYPOTHESES = ((True, True), (True, False), (False, True), (False, False))
+LINK_LOAD_CRITIC_NAME = "link_load"
+LINK_LOAD_CRITIC_FREE_SAMPLE_COUNT = 1024
 
 
 @njit(cache=True, error_model="numpy")
@@ -117,8 +128,10 @@ class LinkLoadCriticHistory:
 
 
 class LinkLoadLatencyCritic:
-    def __init__(self, problem: LatencyCriticProblemData) -> None:
+    def __init__(self, problem: LatencyCriticProblemData, sample_free_rollout: RolloutSampler) -> None:
         self.problem = problem
+        self.sample_free_rollout = sample_free_rollout
+        self.free_sample_count = LINK_LOAD_CRITIC_FREE_SAMPLE_COUNT
         self.flow_info = np.ascontiguousarray(
             np.concatenate([problem.flow_source_entity[:, None], problem.flow_destination_entities], axis=1),
             dtype=np.int64,
@@ -128,6 +141,7 @@ class LinkLoadLatencyCritic:
         )
         self.history = LinkLoadCriticHistory()
         self.posterior: HypothesisPosterior | None = None
+        self.last_batch_statistics: dict[str, object] = {}
 
     @property
     def is_ready(self) -> bool:
@@ -157,12 +171,55 @@ class LinkLoadLatencyCritic:
             raise RuntimeError(message)
         return self.posterior.mixture_prediction(self.link_load_features(core_action_indices))
 
-    def observe(self, core_action_indices: IntegerArray, latencies_ns: FloatArray) -> None:
+    def critic_rewards(self, rollout: RolloutBatch) -> torch.Tensor:
+        return -torch.as_tensor(self.predicted_latencies_ns(rollout.core_action_indices.numpy()), dtype=torch.float64)
+
+    def critic_samples(self, rollout: RolloutBatch, rewards: torch.Tensor, reward_scale: float) -> CriticSamples:
+        self.last_batch_statistics = {}
+        if not self.is_ready or reward_scale <= 0.0:
+            return evaluated_samples_only(rollout, centred_and_scaled(rewards, reward_scale), self.statistics())
+        batch_rewards = rewards.double()
+        residuals = batch_rewards - self.critic_rewards(rollout)
+        self.last_batch_statistics = {
+            "critic_batch_pearson": float(
+                torch.corrcoef(torch.stack([batch_rewards, batch_rewards - residuals]))[0, 1]
+            ),
+            "critic_residual_variance_ratio": float(residuals.var(unbiased=False) / batch_rewards.var(unbiased=False)),
+        }
+        free_rollout = self.sample_free_rollout(self.free_sample_count)
+        free_critic_rewards = self.critic_rewards(free_rollout)
+        batch_size = int(batch_rewards.numel())
+        free_sample_count = int(free_critic_rewards.numel())
+        return CriticSamples(
+            rollout=concatenate_rollouts(rollout, free_rollout),
+            scaled_advantages=torch.cat(
+                [centred_and_scaled(residuals, reward_scale), centred_and_scaled(free_critic_rewards, reward_scale)]
+            ),
+            sample_weights=torch.cat(
+                [
+                    torch.full((batch_size,), 1.0 / batch_size, dtype=torch.float64),
+                    torch.full((free_sample_count,), 1.0 / free_sample_count, dtype=torch.float64),
+                ]
+            ),
+            group_sizes=torch.cat(
+                [
+                    torch.full((batch_size,), float(batch_size), dtype=torch.float64),
+                    torch.full((free_sample_count,), float(free_sample_count), dtype=torch.float64),
+                ]
+            ),
+            evaluated_sample_count=batch_size,
+            critic_statistics=self.statistics(),
+        )
+
+    def observe(self, rollout: RolloutBatch, rewards: torch.Tensor) -> None:
+        latencies_ns = -rewards.double().numpy()
         finite = np.isfinite(latencies_ns)
         if not finite.any():
             return
-        self.history.features_per_hypothesis.append(self.link_load_features(core_action_indices[finite]))
-        self.history.latencies_ns.append(np.asarray(latencies_ns[finite], dtype=np.float64))
+        self.history.features_per_hypothesis.append(
+            self.link_load_features(rollout.core_action_indices.numpy()[finite])
+        )
+        self.history.latencies_ns.append(latencies_ns[finite])
         features = np.concatenate(self.history.features_per_hypothesis, axis=1)
         latencies = np.concatenate(self.history.latencies_ns)
         age_in_samples = np.arange(len(latencies) - 1, -1, -1, dtype=np.float64)
@@ -181,4 +238,8 @@ class LinkLoadLatencyCritic:
             "critic_slope": self.posterior.fits[best].slope,
             "critic_intercept_ns": self.posterior.fits[best].intercept,
             "critic_weighted_r_squared": self.posterior.fits[best].weighted_coefficient_of_determination,
+            **self.last_batch_statistics,
         }
+
+    def training_meta(self) -> dict[str, object]:
+        return {"critic": LINK_LOAD_CRITIC_NAME, "critic_free_samples": self.free_sample_count}

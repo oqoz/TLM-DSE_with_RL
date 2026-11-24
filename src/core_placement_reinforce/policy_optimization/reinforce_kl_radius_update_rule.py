@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
     from core_placement_reinforce.actors.rollout_batch import RolloutBatch
     from core_placement_reinforce.actors.sequential_masked_actor import SequentialMaskedActor
-    from core_placement_reinforce.latency_critic.link_load_critic import LinkLoadLatencyCritic
+    from core_placement_reinforce.critics.placement_critic import CriticSamples, PlacementCritic
     from core_placement_reinforce.policy_optimization.policy_training_loop import PlacementCountsByTileName
 
 logger = logging.getLogger(__name__)
@@ -65,8 +65,6 @@ DISTRIBUTION_PARAMETERS_PER_TILE = 4
 ALTERNATING_HALF_BATCH_WALK_SETTING_KEY = "alternating_half_batch_walk"
 DEFAULT_WALKS_WITH_ALTERNATING_HALF_BATCHES = False
 HALF_BATCH_COUNT = 2
-LATENCY_CRITIC_FREE_SAMPLES_SETTING_KEY = "latency_critic_free_samples"
-DEFAULT_LATENCY_CRITIC_FREE_SAMPLE_COUNT = 1024
 
 
 def no_op_update_statistics() -> dict[str, object]:
@@ -129,13 +127,6 @@ def expected_changed_tile_count(
 ) -> torch.Tensor:
     total_variation_per_step = 0.5 * (old_log_probability_mass.exp() - new_log_probability_mass.exp()).abs().sum(dim=-1)
     return total_variation_per_step.sum(dim=-1).mean()
-
-
-def rewards_scaled_by_recent_standard_deviation(rewards: torch.Tensor, recent_rewards: torch.Tensor) -> torch.Tensor:
-    standard_deviation = recent_rewards.std(unbiased=False)
-    if not bool(standard_deviation.any()):
-        return torch.zeros_like(rewards)
-    return (rewards - rewards.mean()) / standard_deviation
 
 
 def masked_categorical_entropy(log_probability_mass: torch.Tensor) -> torch.Tensor:
@@ -382,15 +373,6 @@ class SameBatchObjective:
     kl_sample_count: int = 0
 
 
-@dataclass(frozen=True)
-class ControlVariateSamples:
-    core_action_indices: torch.Tensor
-    masks_before_each_step: torch.Tensor
-    old_log_probabilities: torch.Tensor
-    old_log_probability_mass: torch.Tensor
-    scaled_advantages: torch.Tensor
-
-
 def measure_control_variate_parameters(
     objective: SameBatchObjective,
     new_log_probabilities: torch.Tensor,
@@ -421,13 +403,10 @@ class ReinforceKlRadiusUpdateRule:
         self,
         actor: SequentialMaskedActor,
         settings: Mapping[str, object],
-        latency_critic: LinkLoadLatencyCritic | None = None,
+        critic: PlacementCritic,
     ) -> None:
         self.actor = actor
-        self.latency_critic = latency_critic
-        self.latency_critic_free_sample_count = read_integer_setting(
-            settings, LATENCY_CRITIC_FREE_SAMPLES_SETTING_KEY, DEFAULT_LATENCY_CRITIC_FREE_SAMPLE_COUNT
-        )
+        self.critic = critic
         self.batch_size = read_integer_setting(settings, "batch_size", DEFAULT_BATCH_SIZE)
         self.update_count = read_integer_setting(settings, "num_updates", DEFAULT_UPDATE_COUNT)
         self.kl_delta = read_float_setting(settings, "kl_delta", DEFAULT_KL_DELTA)
@@ -455,14 +434,11 @@ class ReinforceKlRadiusUpdateRule:
         self.walks_with_alternating_half_batches = read_boolean_setting(
             settings, ALTERNATING_HALF_BATCH_WALK_SETTING_KEY, default=DEFAULT_WALKS_WITH_ALTERNATING_HALF_BATCHES
         )
-        uses_paper_walk = (
+        self.uses_paper_walk = (
             self.same_batch_estimator == IMPORTANCE_SAMPLED_ESTIMATOR
             and self.direction_rule == ADAM_DIRECTION_RULE
             and not self.walks_with_alternating_half_batches
         )
-        if latency_critic is not None and not uses_paper_walk:
-            message = "the latency critic runs only with importance_sampled, adam and no alternating half batches"
-            raise ValueError(message)
         self.recent_rewards: deque[float] = deque(maxlen=max(self.batch_size, REWARD_SCALE_SAMPLE_COUNT))
         self.delta_window_update_count = max(1, round(DELTA_WINDOW_SAMPLE_COUNT / self.batch_size))
         self.distribution_log_every_update_count = max(1, DISTRIBUTION_LOG_SAMPLE_COUNT // self.batch_size)
@@ -489,8 +465,7 @@ class ReinforceKlRadiusUpdateRule:
             CONFIDENCE_BOUND_STANDARD_ERRORS_SETTING_KEY: self.confidence_bound_standard_errors,
             DIRECTION_RULE_SETTING_KEY: self.direction_rule,
             ALTERNATING_HALF_BATCH_WALK_SETTING_KEY: self.walks_with_alternating_half_batches,
-            "latency_critic": "link_load" if self.latency_critic is not None else "none",
-            LATENCY_CRITIC_FREE_SAMPLES_SETTING_KEY: self.latency_critic_free_sample_count,
+            **self.critic.training_meta(),
         }
 
     def sample_rollout_batch(self, batch_size: int) -> RolloutBatch:
@@ -518,8 +493,7 @@ class ReinforceKlRadiusUpdateRule:
                 int((~finite).sum()),
                 rewards.numel(),
             )
-        actions = rollout.core_action_indices[finite]
-        masks = rollout.masks_before_each_step[finite]
+        finite_rollout = rollout.select_samples(finite)
         finite_rewards = rewards[finite].double()
         if finite_rewards.numel() == 0:
             return 0.0
@@ -528,34 +502,18 @@ class ReinforceKlRadiusUpdateRule:
         if finite_rewards.numel() < MINIMUM_SAMPLES_FOR_LEAVE_ONE_OUT:
             return 0.0
         self.recent_rewards.extend(finite_rewards.tolist())
-        recent = torch.tensor(list(self.recent_rewards), dtype=torch.float64)
-        scaled = rewards_scaled_by_recent_standard_deviation(finite_rewards, recent)
-        statistics["reward_scale"] = float(recent.std(unbiased=False))
-        with torch.no_grad():
-            old_log_probabilities, old_log_probability_mass = self.actor.evaluate_batch_with_log_probability_mass(
-                actions, masks
-            )
-        old_entropy = masked_categorical_entropy(old_log_probability_mass)
-        statistics["entropy"] = float(old_entropy.mean())
-        statistics["joint_entropy"] = float(old_entropy.sum(dim=1).mean())
-        if not bool(scaled.any()):
+        reward_scale = float(torch.tensor(list(self.recent_rewards), dtype=torch.float64).std(unbiased=False))
+        statistics["reward_scale"] = reward_scale
+        samples = self.critic.critic_samples(finite_rollout, finite_rewards, reward_scale)
+        self.critic.observe(finite_rollout, finite_rewards)
+        statistics.update(samples.critic_statistics)
+        if samples.has_free_samples and not self.uses_paper_walk:
+            message = "free critic samples need importance_sampled, adam and no alternating half batches"
+            raise ValueError(message)
+        objective = self.same_batch_objective(samples, statistics)
+        if not bool(samples.scaled_advantages.any()):
             self.accumulate_gradient_and_return_direction(torch.zeros_like(self.first_moment))
             return 0.0
-        objective = SameBatchObjective(
-            core_action_indices=actions,
-            masks_before_each_step=masks,
-            old_log_probabilities=old_log_probabilities,
-            old_log_probability_mass=old_log_probability_mass,
-            old_placement_log_probabilities=old_log_probabilities.sum(dim=1),
-            scaled_rewards=scaled,
-            sample_count=finite_rewards.numel(),
-            half_batch_masks=half_batch_sample_masks(finite_rewards.numel())
-            if self.walks_with_alternating_half_batches
-            else None,
-        )
-        if self.latency_critic is not None:
-            objective = self.objective_with_latency_critic(objective, finite_rewards, recent, statistics)
-            self.latency_critic.observe(actions.numpy(), -finite_rewards.numpy())
         final_measurement = self.walk_kl_radius(objective, statistics)
         if final_measurement is None:
             return 0.0
@@ -564,82 +522,39 @@ class ReinforceKlRadiusUpdateRule:
         statistics["step_gain_ns"] = final_measurement.same_batch_gain * float(finite_rewards.std(unbiased=False))
         statistics["step_estimator_gain"] = final_measurement.estimator_gain
         statistics["tile_changes"] = float(
-            expected_changed_tile_count(old_log_probability_mass, final_measurement.new_log_probability_mass)
+            expected_changed_tile_count(
+                objective.old_log_probability_mass[: samples.evaluated_sample_count],
+                final_measurement.new_log_probability_mass,
+            )
         )
         statistics["joint_ess"] = placement_effective_sample_ratio(final_measurement.per_step_log_ratio)
         return -final_measurement.same_batch_gain
 
-    def control_variate_samples(self, recent_reward_scale: float) -> ControlVariateSamples:
-        if self.latency_critic is None:
-            message = "control variate samples need a latency critic"
-            raise RuntimeError(message)
-        free_rollout = self.actor.sample_batch(self.latency_critic_free_sample_count)
+    def same_batch_objective(self, samples: CriticSamples, statistics: dict[str, object]) -> SameBatchObjective:
         with torch.no_grad():
-            free_log_probabilities, free_log_probability_mass = self.actor.evaluate_batch_with_log_probability_mass(
-                free_rollout.core_action_indices, free_rollout.masks_before_each_step
+            old_log_probabilities, old_log_probability_mass = self.actor.evaluate_batch_with_log_probability_mass(
+                samples.rollout.core_action_indices, samples.rollout.masks_before_each_step
             )
-        free_critic_rewards = -torch.as_tensor(
-            self.latency_critic.predicted_latencies_ns(free_rollout.core_action_indices.numpy()), dtype=torch.float64
-        )
-        return ControlVariateSamples(
-            core_action_indices=free_rollout.core_action_indices,
-            masks_before_each_step=free_rollout.masks_before_each_step,
-            old_log_probabilities=free_log_probabilities,
-            old_log_probability_mass=free_log_probability_mass,
-            scaled_advantages=(free_critic_rewards - free_critic_rewards.mean()) / recent_reward_scale,
-        )
-
-    def objective_with_latency_critic(
-        self,
-        objective: SameBatchObjective,
-        finite_rewards: torch.Tensor,
-        recent: torch.Tensor,
-        statistics: dict[str, object],
-    ) -> SameBatchObjective:
-        statistics.update(self.latency_critic.statistics() if self.latency_critic is not None else {})
-        recent_reward_scale = float(recent.std(unbiased=False))
-        if self.latency_critic is None or not self.latency_critic.is_ready or recent_reward_scale <= 0.0:
-            return objective
-        critic_rewards = -torch.as_tensor(
-            self.latency_critic.predicted_latencies_ns(objective.core_action_indices.numpy()), dtype=torch.float64
-        )
-        residuals = finite_rewards - critic_rewards
-        statistics["critic_batch_pearson"] = float(torch.corrcoef(torch.stack([finite_rewards, critic_rewards]))[0, 1])
-        statistics["critic_residual_variance_ratio"] = float(
-            residuals.var(unbiased=False) / finite_rewards.var(unbiased=False)
-        )
-        free_samples = self.control_variate_samples(recent_reward_scale)
-        batch_size = objective.sample_count
-        free_sample_count = int(free_samples.scaled_advantages.numel())
-        combined_old_log_probabilities = torch.cat(
-            [objective.old_log_probabilities, free_samples.old_log_probabilities]
-        )
+        evaluated_sample_count = samples.evaluated_sample_count
+        old_entropy = masked_categorical_entropy(old_log_probability_mass[:evaluated_sample_count])
+        statistics["entropy"] = float(old_entropy.mean())
+        statistics["joint_entropy"] = float(old_entropy.sum(dim=1).mean())
+        sample_count = int(samples.scaled_advantages.numel())
+        weighted = samples.has_free_samples
         return SameBatchObjective(
-            core_action_indices=torch.cat([objective.core_action_indices, free_samples.core_action_indices]),
-            masks_before_each_step=torch.cat([objective.masks_before_each_step, free_samples.masks_before_each_step]),
-            old_log_probabilities=combined_old_log_probabilities,
-            old_log_probability_mass=torch.cat(
-                [objective.old_log_probability_mass, free_samples.old_log_probability_mass]
-            ),
-            old_placement_log_probabilities=combined_old_log_probabilities.sum(dim=1),
-            scaled_rewards=torch.cat(
-                [(residuals - residuals.mean()) / recent_reward_scale, free_samples.scaled_advantages]
-            ),
-            sample_count=batch_size + free_sample_count,
-            half_batch_masks=None,
-            sample_weights=torch.cat(
-                [
-                    torch.full((batch_size,), 1.0 / batch_size, dtype=torch.float64),
-                    torch.full((free_sample_count,), 1.0 / free_sample_count, dtype=torch.float64),
-                ]
-            ),
-            gradient_weight_scales=torch.cat(
-                [
-                    torch.full((batch_size,), 1.0 / (batch_size - 1), dtype=torch.float64),
-                    torch.full((free_sample_count,), 1.0 / (free_sample_count - 1), dtype=torch.float64),
-                ]
-            ),
-            kl_sample_count=batch_size,
+            core_action_indices=samples.rollout.core_action_indices,
+            masks_before_each_step=samples.rollout.masks_before_each_step,
+            old_log_probabilities=old_log_probabilities,
+            old_log_probability_mass=old_log_probability_mass,
+            old_placement_log_probabilities=old_log_probabilities.sum(dim=1),
+            scaled_rewards=samples.scaled_advantages,
+            sample_count=sample_count,
+            half_batch_masks=half_batch_sample_masks(sample_count)
+            if self.walks_with_alternating_half_batches
+            else None,
+            sample_weights=samples.sample_weights if weighted else None,
+            gradient_weight_scales=1.0 / (samples.group_sizes - 1.0) if weighted else None,
+            kl_sample_count=evaluated_sample_count,
         )
 
     def measure_parameters(self, objective: SameBatchObjective, parameters: torch.Tensor) -> CandidateMeasurement:

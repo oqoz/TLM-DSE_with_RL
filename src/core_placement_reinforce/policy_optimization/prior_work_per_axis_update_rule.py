@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import replace
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, cast
 
 import torch
 
@@ -20,10 +20,11 @@ from core_placement_reinforce.policy_optimization.clipped_surrogate_update_rules
 from core_placement_reinforce.run_settings import read_float_setting
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Iterator, Mapping
 
     from core_placement_reinforce.actors.rollout_batch import RolloutBatch
     from core_placement_reinforce.actors.sequential_masked_actor import SequentialMaskedActor
+    from core_placement_reinforce.critics.placement_critic import CriticSamples, PlacementCritic
     from core_placement_reinforce.policy_optimization.policy_training_loop import PlacementCountsByTileName
 
 logger = logging.getLogger(__name__)
@@ -40,6 +41,8 @@ class AxisProbabilityActor(Protocol):
 
     def distribution_parameters(self) -> dict[str, dict[str, object]]: ...
 
+    def parameters(self) -> Iterator[torch.nn.Parameter]: ...
+
 
 def axis_probabilities_at_cells(actor: AxisProbabilityActor, axis_cells: torch.Tensor) -> torch.Tensor:
     probability_x, probability_y = actor.axis_probabilities()
@@ -55,12 +58,17 @@ def prior_work_surrogate(
     new_probabilities: torch.Tensor,
     old_probabilities: torch.Tensor,
     advantage: torch.Tensor,
-    clip_epsilon: float,
+    clip_epsilon_and_samples: tuple[float, CriticSamples],
 ) -> tuple[torch.Tensor, float]:
+    clip_epsilon, samples = clip_epsilon_and_samples
     ratio = torch.exp(floored_log(new_probabilities) - floored_log(old_probabilities))
     weight = advantage.unsqueeze(-1)
     surrogate = torch.min(ratio * weight, torch.clamp(ratio, 1 - clip_epsilon, 1 + clip_epsilon) * weight)
-    loss = -surrogate.mean(dim=(0, 1)).sum()
+    if samples.has_free_samples:
+        per_sample_surrogate = surrogate.mean(dim=1)
+        loss = -(samples.sample_weights.to(surrogate.dtype).unsqueeze(-1) * per_sample_surrogate).sum()
+    else:
+        loss = -surrogate.mean(dim=(0, 1)).sum()
     clip_fraction = float(((ratio.detach() - 1.0).abs() > clip_epsilon).float().mean())
     return loss, clip_fraction
 
@@ -89,13 +97,14 @@ class PriorWorkPerAxisUpdateRule:
         *,
         optimizer_name: str,
         actor: AxisProbabilityActor,
-        parameters: list[torch.nn.Parameter],
         sample_batch: Callable[[int], RolloutBatch],
         settings: Mapping[str, object],
+        critic: PlacementCritic,
     ) -> None:
         self.optimizer_name = optimizer_name
         self.actor = actor
-        self.parameters = parameters
+        self.critic = critic
+        self.parameters = list(actor.parameters())
         self.sample_batch = sample_batch
         self.step_optimizer_settings = read_step_optimizer_settings(settings, PRIOR_WORK_DEFAULT_LEARNING_RATE)
         self.inner_epoch_settings = read_inner_epoch_settings(settings, PRIOR_WORK_DEFAULT_INNER_EPOCH_COUNT)
@@ -118,6 +127,7 @@ class PriorWorkPerAxisUpdateRule:
             "target_kl": self.inner_epoch_settings.target_kl,
             "grad_clip_norm": self.inner_epoch_settings.gradient_clip_norm,
             "clip_eps": self.clip_epsilon,
+            **self.critic.training_meta(),
         }
 
     def sample_rollout_batch(self, batch_size: int) -> RolloutBatch:
@@ -127,8 +137,6 @@ class PriorWorkPerAxisUpdateRule:
         if rollout.axis_cells is None or rollout.old_axis_probabilities is None:
             message = "update needs the axis cells of a sampled batch"
             raise RuntimeError(message)
-        axis_cells = rollout.axis_cells
-        old_probabilities = rollout.old_axis_probabilities
         finite_reward_mask = torch.isfinite(rewards)
         if not bool(finite_reward_mask.all()):
             logger.warning(
@@ -136,24 +144,29 @@ class PriorWorkPerAxisUpdateRule:
                 int((~finite_reward_mask).sum()),
                 rewards.numel(),
             )
-            axis_cells = axis_cells[finite_reward_mask]
-            old_probabilities = old_probabilities[finite_reward_mask]
+            rollout = rollout.select_samples(finite_reward_mask)
             rewards = rewards[finite_reward_mask]
         if rewards.numel() < MINIMUM_SAMPLES_FOR_UNBIASED_STANDARD_DEVIATION:
             return 0.0
-        standardized_rewards = (rewards - rewards.mean()) / (rewards.std() + STANDARD_DEVIATION_EPSILON)
+        samples = self.critic.critic_samples(rollout, rewards, float(rewards.std() + STANDARD_DEVIATION_EPSILON))
+        self.critic.observe(rollout, rewards)
+        axis_cells = cast("torch.Tensor", samples.rollout.axis_cells)
+        old_probabilities = cast("torch.Tensor", samples.rollout.old_axis_probabilities)
         advantage = torch.clamp(
-            standardized_rewards, -REWARD_CLAMP_IN_STANDARD_DEVIATIONS, REWARD_CLAMP_IN_STANDARD_DEVIATIONS
+            samples.scaled_advantages.to(rewards.dtype),
+            -REWARD_CLAMP_IN_STANDARD_DEVIATIONS,
+            REWARD_CLAMP_IN_STANDARD_DEVIATIONS,
         ).unsqueeze(1)
 
         def measure_epoch() -> InnerEpochMeasurement:
             new_probabilities = axis_probabilities_at_cells(self.actor, axis_cells)
             log_ratio = (floored_log(new_probabilities) - floored_log(old_probabilities)).detach()
             loss, clip_fraction = prior_work_surrogate(
-                new_probabilities, old_probabilities, advantage, self.clip_epsilon
+                new_probabilities, old_probabilities, advantage, (self.clip_epsilon, samples)
             )
+            batch_log_ratio = log_ratio[: samples.evaluated_sample_count]
             return InnerEpochMeasurement(
-                approximate_kl=float(((log_ratio.exp() - 1.0) - log_ratio).mean()),
+                approximate_kl=float(((batch_log_ratio.exp() - 1.0) - batch_log_ratio).mean()),
                 loss=loss,
                 clip_fraction=clip_fraction,
             )
@@ -168,6 +181,7 @@ class PriorWorkPerAxisUpdateRule:
             "approx_kl": outcome.approximate_kl,
             "ppo_epochs_run": outcome.epochs_run,
             "clip_fraction": outcome.clip_fraction,
+            **samples.critic_statistics,
         }
         return outcome.average_loss
 

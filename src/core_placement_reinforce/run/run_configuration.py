@@ -42,8 +42,6 @@ ALLOWED_CONFIG_KEYS = frozenset(
         "confidence_bound_standard_errors",
         "direction_rule",
         "alternating_half_batch_walk",
-        "latency_critic",
-        "latency_critic_free_samples",
         "sim_timeout",
     }
 )
