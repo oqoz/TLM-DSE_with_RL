@@ -4,13 +4,13 @@
 
 Commit hash of current implementation:
 
-`b1f992669ed8d8156e86f4cdafa1ced712a740b5` (branch `self-normalized-split-batch-walk`, from `exact-objective-estimators-and-natural-direction` at `32b3a94`)
+`c1331d910c3a1c6c0e3430541c755d2631d1522b` (branch `exact-objective-fixed-radius`, from `self-normalized-split-batch-walk` at `f28b5c3`)
 
 Brief summary and result explaination of this experiment (4-5 lines):
 
-Variant A of the parent branch (exact objective, self-normalized estimate $\hat L_{\mathrm{SN}}$, Adam direction, $\delta_{\mathrm{sched}}$ from 0.1 up to 0.4, $K = 5$, no clip) with the new switch `alternating_half_batch_walk: true`: the batch is cut into two fixed halves $H_0$ (first $\lfloor B/2 \rfloor$ samples) and $H_1$ (the rest); inner step $k$ takes its gradient, and Adam's moment update, from $H_{k \bmod 2}$ only, and chooses $f^\star$ and decides to stop by $\hat L_{\mathrm{SN}}$ on the other half $H_{(k+1) \bmod 2}$. $\hat A_i$ and $D$ still use the whole batch.
-Why: on the parent branch A kept the paper's speed on cases A and C (4,672 and 10,816 evaluations) but still walked to the radius end in updates 1–200 and still trapped seeds 4 and 5 on case B; with the same batch choosing and judging the step, the judged gain is highest at the radius end by construction (original MEMO §32: 99–100% of updates 1–50). Judging on the half that did not choose the direction should stop the walk when the step only fits a few samples of the other half, and the alternation keeps a sample that has just been fitted from choosing the next direction.
-Result (lab2, case B, seeds 1–15, 400 updates, `configs/self_normalized_split_batch_walk_t2a_s1`; A alone in brackets): 1 trapped seed, 6 at 9,050 [2: seed 4 at 12,870, seed 5 at 11,380]; final best mean 7,647 [8,147], worst 9,050 [12,870]; 7/15 reached the +2% target 7,548 [7/15] at 11,776–16,064 evaluations [6,016–11,456], so the median over all seeds is still above 25,600, and five more seeds ended at 7,550–7,560. The split rescued seeds 4 and 5 (7,550 and 7,430) but trapped seed 6, which A alone solved (7,560). The held-out half did not shorten the step, it only skipped updates: updates 1–50 walked to the full $\delta_{\mathrm{sched}}$ in 81% and took no step in 19% [100% and 0%], none stopped partway; updates 51–200: 60% full, 2% partway, 38% no step [96%, 1%, 3%]. The skipped updates slowed the median best curve (update 40: 8,820, update 100: 7,870 [8,550, 7,650]).
+The paper's walk with the exact objective $L$ (defaults: `importance_sampled`, `adam`, no half-batch switch, $K = 5$, no clip) with the latency schedule switched off (new switch `kl_delta_schedule: false`, ported from `placement-ratio-clip-fixed-radius` at `3c0812e`), so every update gets the fixed radius $\delta = 0.07$ (`kl_delta` $=$ `kl_delta_max` $= 0.07$) instead of $\delta_{\mathrm{sched}}$ (0.1 growing to 0.4).
+Why: on case B the fixed-radius run of `placement-ratio-clip-fixed-radius` (PPO's clipped surrogate $L^{\mathrm{clip}}$, $\varepsilon_{\mathrm{clip}} = 0.6$, same walk, $\delta = 0.07$) trapped 1/15 seeds and reached the +2% target 7,548 on 8/15 (median 16,640 evaluations), while with $\delta_{\mathrm{sched}}$ both $L^{\mathrm{clip}}$ (4 trapped, 0/15) and the exact $L$ (paper, 3 trapped, 5/15) failed. This run differs from that fixed-radius run only by the missing clip, so it tells whether the clip or the small fixed radius made the difference.
+Running on lab2: case B, seeds 1–15 (`configs/exact_objective_fixed_radius_t2a_s1`). Local smoke test (case B, seed 4, batch 64, 40 updates): $\delta = 0.07$ in all 40 updates although the schedule's $q$ was 0.894 at update 20 (it would have grown the radius to 0.105); 39 updates took all 5 inner steps and ended at $D = 0.070$, update 18 took no step; best 13,930 at update 40.
 
 ## Variables
 
@@ -48,9 +48,9 @@ Write variables and their meaning/definitions here:
 | $\omega_i(\theta)$ | gradient weight of sample $i$ |
 | $D(\theta)$ | chain-rule KL from $\pi_{\mathrm{old}}$ to $\pi_\theta$ on the batch |
 | $\mathcal{I}_t(\theta) \in \mathbb{R}^{4\times4}$ | Fisher block of tile $t$ on the batch |
-| $\delta_{\mathrm{sched}}$ | radius from the latency schedule, starts at `kl_delta` $= 0.1$ |
-| $\delta_{\max}$ | `kl_delta_max` $= 0.4$ |
-| $\delta$ | radius applied in this update, $\delta_{\mathrm{sched}}$ |
+| $\delta_{\mathrm{sched}}$ | radius from the latency schedule, starts at `kl_delta`; switched off on this branch (`kl_delta_schedule: false`) |
+| $\delta_{\max}$ | `kl_delta_max` $= 0.07$ on this branch |
+| $\delta$ | radius applied in this update, fixed at `kl_delta` $= 0.07$ on this branch |
 | $\delta_{\mathrm{floor}} = 10^{-6}$ | smallest radius |
 | $K$ | `inner_steps` $= 5$ |
 | $m, v^{\mathrm{Adam}}$ | Adam's first and second moments (float64), $n$ the number of accumulations so far |
@@ -182,7 +182,7 @@ $$
 
 with $^{+}$ the Moore–Penrose pseudo-inverse. For $M$ of full row rank this is $d = \mathcal{I}_\theta^{+} g_\theta$ with $\mathcal{I}_\theta = M^{\top}\mathcal{I}_\phi M$ and $g_\theta = M^{\top} g_\phi$: the minimum-norm steepest-ascent direction under the KL metric, computed exactly (no conjugate-gradient approximation, no Adam moments).
 
-**3. Latency schedule $\delta_{\mathrm{sched}}$.** With $W = \operatorname{round}(640 / B)$ updates per window and $\bar\ell_k$ the mean latency of update $k$, after every $W$-th update (from update $2W$ on):
+**3. Latency schedule $\delta_{\mathrm{sched}}$ (off on this branch).** With `kl_delta_schedule: true`, with $W = \operatorname{round}(640 / B)$ updates per window and $\bar\ell_k$ the mean latency of update $k$, after every $W$-th update (from update $2W$ on):
 
 $$
 q = \frac{\frac{1}{W}\sum_{k=u-W+1}^{u} \bar\ell_k}{\frac{1}{W}\sum_{k=u-2W+1}^{u-W} \bar\ell_k},\qquad
@@ -192,8 +192,12 @@ q = \frac{\frac{1}{W}\sum_{k=u-W+1}^{u} \bar\ell_k}{\frac{1}{W}\sum_{k=u-2W+1}^{
 \max(0.5\,\delta_{\mathrm{sched}},\ \delta_{\mathrm{floor}}) & q \ge 1\\
 \delta_{\mathrm{sched}} & \text{otherwise}
 \end{cases}
-\qquad
-\boxed{\,\delta = \delta_{\mathrm{sched}}\,}
+$$
+
+With `kl_delta_schedule: false` (this branch) $q$ is still computed and logged as `delta_ratio`, but the radius never changes:
+
+$$
+\boxed{\,\delta = \texttt{kl\_delta} = 0.07\ \text{in every update}\,}
 $$
 
 **4. Inner walk on the same batch.** With $\Delta = \delta / K$, $\theta_0 = \theta_{\mathrm{old}}$, $D_0 = 0$, for $k = 0, \dots, K-1$ (without the switch $P_k = Q_k =$ the whole batch):
@@ -213,6 +217,6 @@ and $D_{k+1} = D(\theta_{k+1})$; $\hat L_\star^{H}(\theta_0)$ is the estimate at
 **5. Result.** $\theta_{\mathrm{new}}$ is the last accepted $\theta_k$. By construction $D(\theta_{\mathrm{new}}) \le \delta$, and every accepted step raised the estimate on the half that judged it:
 
 - the objective $\hat L_\star$ chooses the direction (through $g_\star^{P_k} \propto \nabla_\theta \hat L_\star^{P_k}$ fed to Adam or to the exact natural gradient) and the length (through $f^\star = \arg\max_f \hat L_\star^{Q_k}$ and the stop rule), on different halves when the switch is on;
-- the constraint $D \le \delta = \delta_{\mathrm{sched}}$ bounds the length, and the natural direction of C measures the direction in the same KL;
+- the constraint $D \le \delta$ ($= 0.07$ on this branch) bounds the length, and the natural direction of C measures the direction in the same KL;
 - with the defaults (`importance_sampled`, `adam`, no switch) the walk is the paper's REINFORCE (only the stop threshold of the first inner step is the computed $\hat L_\star(\theta_{\mathrm{old}}) = \bar A$ instead of the constant 0);
 - the next batch is sampled from $\pi_{\theta_{\mathrm{new}}}$, which becomes the next $\pi_{\mathrm{old}}$.
