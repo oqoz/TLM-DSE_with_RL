@@ -12,10 +12,6 @@ from core_placement_reinforce.policy_network.gaussian_tile_distribution_network 
     GaussianTileDistributionNetwork,
     RouterScoringNetwork,
 )
-from core_placement_reinforce.policy_network.prior_work_graph_network import (
-    axis_softmax_of_densities,
-    normalized_axis,
-)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -56,8 +52,6 @@ def build_router_coordinates_from_core_block_centre(
 
 class SequentialMaskedActor(nn.Module):
     tile_features: torch.Tensor
-    grid_axis_x: torch.Tensor
-    grid_axis_y: torch.Tensor
 
     def __init__(
         self,
@@ -89,9 +83,6 @@ class SequentialMaskedActor(nn.Module):
         router_coordinates, mean_range_x, mean_range_y = build_router_coordinates_from_core_block_centre(
             self.core_router_ids, self.grid_column_count
         )
-        self.core_block_centre = core_block_centre(self.core_router_ids, self.grid_column_count)
-        self.register_buffer("grid_axis_x", normalized_axis(self.grid_column_count))
-        self.register_buffer("grid_axis_y", normalized_axis(self.grid_row_count))
         self.router_scoring_network = RouterScoringNetwork(
             GaussianTileDistributionNetwork(
                 feature_count_per_tile=int(tile_features.shape[1]),
@@ -110,24 +101,6 @@ class SequentialMaskedActor(nn.Module):
 
     def router_log_density_matrix(self) -> torch.Tensor:
         return self.router_scoring_network.compute_router_log_density_matrix(self.tile_features)
-
-    def axis_probabilities(self) -> tuple[torch.Tensor, torch.Tensor]:
-        distribution = self.router_scoring_network.tile_distribution_network.compute_tile_distribution(
-            self.tile_features
-        )
-        location = distribution.loc
-        scale = distribution.scale
-        probabilities: list[torch.Tensor] = []
-        for axis, cell_count, grid_axis in (
-            (0, self.grid_column_count, self.grid_axis_x),
-            (1, self.grid_row_count, self.grid_axis_y),
-        ):
-            half_span = max((cell_count - 1) / 2.0, HALF_CELL)
-            offset = self.core_block_centre[axis] - (cell_count - 1) / 2.0
-            axis_location = (location[:, axis] + offset) / half_span
-            axis_scale = scale[:, axis] / half_span
-            probabilities.append(axis_softmax_of_densities(axis_location, axis_scale, grid_axis))
-        return probabilities[0], probabilities[1]
 
     def sample_placements_from_router_scores(self, router_scores: torch.Tensor, batch_size: int) -> RolloutBatch:
         if batch_size <= 0:

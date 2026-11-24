@@ -3,19 +3,20 @@ from __future__ import annotations
 import logging
 import math
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 
 import torch
 from torch.nn.utils import parameters_to_vector, vector_to_parameters
 
-from core_placement_reinforce.run_settings import read_float_setting, read_integer_setting
+from core_placement_reinforce.run_settings import read_boolean_setting, read_float_setting, read_integer_setting
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
     from core_placement_reinforce.actors.rollout_batch import RolloutBatch
     from core_placement_reinforce.actors.sequential_masked_actor import SequentialMaskedActor
+    from core_placement_reinforce.critics.placement_critic import CriticSamples, PlacementCritic
     from core_placement_reinforce.policy_optimization.policy_training_loop import PlacementCountsByTileName
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,8 @@ BISECTION_ITERATION_LIMIT = 40
 BISECTION_RELATIVE_TOLERANCE = 1.0e-3
 DEFAULT_KL_DELTA = 0.1
 DEFAULT_KL_DELTA_MAXIMUM = 0.1
+KL_DELTA_SCHEDULE_SETTING_KEY = "kl_delta_schedule"
+DEFAULT_ADAPTS_KL_DELTA_TO_MEAN_LATENCY = True
 DEFAULT_INNER_STEP_COUNT = 1
 MINIMUM_SAMPLES_FOR_LEAVE_ONE_OUT = 2
 DEFAULT_BATCH_SIZE = 64
@@ -99,13 +102,6 @@ def expected_changed_tile_count(
 ) -> torch.Tensor:
     total_variation_per_step = 0.5 * (old_log_probability_mass.exp() - new_log_probability_mass.exp()).abs().sum(dim=-1)
     return total_variation_per_step.sum(dim=-1).mean()
-
-
-def rewards_scaled_by_recent_standard_deviation(rewards: torch.Tensor, recent_rewards: torch.Tensor) -> torch.Tensor:
-    standard_deviation = recent_rewards.std(unbiased=False)
-    if not bool(standard_deviation.any()):
-        return torch.zeros_like(rewards)
-    return (rewards - rewards.mean()) / standard_deviation
 
 
 def masked_categorical_entropy(log_probability_mass: torch.Tensor) -> torch.Tensor:
@@ -225,6 +221,12 @@ class KlRadiusLineSearch:
         return found
 
 
+@dataclass
+class InnerWalkRecord:
+    exact_gains: list[float] = field(default_factory=list)
+    step_lengths: list[float] = field(default_factory=list)
+
+
 @dataclass(frozen=True)
 class SameBatchObjective:
     core_action_indices: torch.Tensor
@@ -234,15 +236,50 @@ class SameBatchObjective:
     old_placement_log_probabilities: torch.Tensor
     scaled_rewards: torch.Tensor
     sample_count: int
+    sample_weights: torch.Tensor | None = None
+    gradient_weight_scales: torch.Tensor | None = None
+    kl_sample_count: int = 0
+
+
+def measure_control_variate_parameters(
+    objective: SameBatchObjective,
+    new_log_probabilities: torch.Tensor,
+    new_log_probability_mass: torch.Tensor,
+) -> CandidateMeasurement:
+    weights = cast("torch.Tensor", objective.sample_weights)
+    batch_size = objective.kl_sample_count
+    ratio = (new_log_probabilities.sum(dim=1) - objective.old_placement_log_probabilities).exp()
+    gain = float((weights * ratio * objective.scaled_rewards).sum())
+    return CandidateMeasurement(
+        placement_kl=float(
+            placement_kl_from_per_step_kl(
+                exact_categorical_kl(
+                    objective.old_log_probability_mass[:batch_size], new_log_probability_mass[:batch_size]
+                )
+            )
+        ),
+        same_batch_gain=gain,
+        new_log_probability_mass=new_log_probability_mass[:batch_size],
+        per_step_log_ratio=new_log_probabilities[:batch_size] - objective.old_log_probabilities[:batch_size],
+    )
 
 
 class ReinforceKlRadiusUpdateRule:
-    def __init__(self, actor: SequentialMaskedActor, settings: Mapping[str, object]) -> None:
+    def __init__(
+        self,
+        actor: SequentialMaskedActor,
+        settings: Mapping[str, object],
+        critic: PlacementCritic,
+    ) -> None:
         self.actor = actor
+        self.critic = critic
         self.batch_size = read_integer_setting(settings, "batch_size", DEFAULT_BATCH_SIZE)
         self.update_count = read_integer_setting(settings, "num_updates", DEFAULT_UPDATE_COUNT)
         self.kl_delta = read_float_setting(settings, "kl_delta", DEFAULT_KL_DELTA)
         self.kl_delta_maximum = read_float_setting(settings, "kl_delta_max", DEFAULT_KL_DELTA_MAXIMUM)
+        self.adapts_kl_delta_to_mean_latency = read_boolean_setting(
+            settings, KL_DELTA_SCHEDULE_SETTING_KEY, default=DEFAULT_ADAPTS_KL_DELTA_TO_MEAN_LATENCY
+        )
         self.inner_step_count = read_integer_setting(settings, "inner_steps", DEFAULT_INNER_STEP_COUNT)
         if self.inner_step_count < 1:
             message = f"inner_steps must be at least 1, got {self.inner_step_count}"
@@ -267,7 +304,9 @@ class ReinforceKlRadiusUpdateRule:
             "optimizer": "reinforce",
             "kl_delta": self.kl_delta,
             "kl_delta_max": self.kl_delta_maximum,
+            KL_DELTA_SCHEDULE_SETTING_KEY: self.adapts_kl_delta_to_mean_latency,
             "inner_steps": self.inner_step_count,
+            **self.critic.training_meta(),
         }
 
     def sample_rollout_batch(self, batch_size: int) -> RolloutBatch:
@@ -295,8 +334,7 @@ class ReinforceKlRadiusUpdateRule:
                 int((~finite).sum()),
                 rewards.numel(),
             )
-        actions = rollout.core_action_indices[finite]
-        masks = rollout.masks_before_each_step[finite]
+        finite_rollout = rollout.select_samples(finite)
         finite_rewards = rewards[finite].double()
         if finite_rewards.numel() == 0:
             return 0.0
@@ -305,28 +343,15 @@ class ReinforceKlRadiusUpdateRule:
         if finite_rewards.numel() < MINIMUM_SAMPLES_FOR_LEAVE_ONE_OUT:
             return 0.0
         self.recent_rewards.extend(finite_rewards.tolist())
-        recent = torch.tensor(list(self.recent_rewards), dtype=torch.float64)
-        scaled = rewards_scaled_by_recent_standard_deviation(finite_rewards, recent)
-        statistics["reward_scale"] = float(recent.std(unbiased=False))
-        with torch.no_grad():
-            old_log_probabilities, old_log_probability_mass = self.actor.evaluate_batch_with_log_probability_mass(
-                actions, masks
-            )
-        old_entropy = masked_categorical_entropy(old_log_probability_mass)
-        statistics["entropy"] = float(old_entropy.mean())
-        statistics["joint_entropy"] = float(old_entropy.sum(dim=1).mean())
-        if not bool(scaled.any()):
+        reward_scale = float(torch.tensor(list(self.recent_rewards), dtype=torch.float64).std(unbiased=False))
+        statistics["reward_scale"] = reward_scale
+        samples = self.critic.critic_samples(finite_rollout, finite_rewards, reward_scale)
+        self.critic.observe(finite_rollout, finite_rewards)
+        statistics.update(samples.critic_statistics)
+        objective = self.same_batch_objective(samples, statistics)
+        if not bool(samples.scaled_advantages.any()):
             self.accumulate_gradient_and_return_direction(torch.zeros_like(self.first_moment))
             return 0.0
-        objective = SameBatchObjective(
-            core_action_indices=actions,
-            masks_before_each_step=masks,
-            old_log_probabilities=old_log_probabilities,
-            old_log_probability_mass=old_log_probability_mass,
-            old_placement_log_probabilities=old_log_probabilities.sum(dim=1),
-            scaled_rewards=scaled,
-            sample_count=finite_rewards.numel(),
-        )
         final_measurement = self.walk_kl_radius(objective, statistics)
         if final_measurement is None:
             return 0.0
@@ -334,10 +359,37 @@ class ReinforceKlRadiusUpdateRule:
         statistics["step_gain"] = final_measurement.same_batch_gain
         statistics["step_gain_ns"] = final_measurement.same_batch_gain * float(finite_rewards.std(unbiased=False))
         statistics["tile_changes"] = float(
-            expected_changed_tile_count(old_log_probability_mass, final_measurement.new_log_probability_mass)
+            expected_changed_tile_count(
+                objective.old_log_probability_mass[: samples.evaluated_sample_count],
+                final_measurement.new_log_probability_mass,
+            )
         )
         statistics["joint_ess"] = placement_effective_sample_ratio(final_measurement.per_step_log_ratio)
         return -final_measurement.same_batch_gain
+
+    def same_batch_objective(self, samples: CriticSamples, statistics: dict[str, object]) -> SameBatchObjective:
+        with torch.no_grad():
+            old_log_probabilities, old_log_probability_mass = self.actor.evaluate_batch_with_log_probability_mass(
+                samples.rollout.core_action_indices, samples.rollout.masks_before_each_step
+            )
+        evaluated_sample_count = samples.evaluated_sample_count
+        old_entropy = masked_categorical_entropy(old_log_probability_mass[:evaluated_sample_count])
+        statistics["entropy"] = float(old_entropy.mean())
+        statistics["joint_entropy"] = float(old_entropy.sum(dim=1).mean())
+        sample_count = int(samples.scaled_advantages.numel())
+        weighted = samples.has_free_samples
+        return SameBatchObjective(
+            core_action_indices=samples.rollout.core_action_indices,
+            masks_before_each_step=samples.rollout.masks_before_each_step,
+            old_log_probabilities=old_log_probabilities,
+            old_log_probability_mass=old_log_probability_mass,
+            old_placement_log_probabilities=old_log_probabilities.sum(dim=1),
+            scaled_rewards=samples.scaled_advantages,
+            sample_count=sample_count,
+            sample_weights=samples.sample_weights if weighted else None,
+            gradient_weight_scales=1.0 / (samples.group_sizes - 1.0) if weighted else None,
+            kl_sample_count=evaluated_sample_count,
+        )
 
     def measure_parameters(self, objective: SameBatchObjective, parameters: torch.Tensor) -> CandidateMeasurement:
         vector_to_parameters(parameters.float(), self.live_parameters)
@@ -345,6 +397,8 @@ class ReinforceKlRadiusUpdateRule:
             new_log_probabilities, new_log_probability_mass = self.actor.evaluate_batch_with_log_probability_mass(
                 objective.core_action_indices, objective.masks_before_each_step
             )
+        if objective.sample_weights is not None:
+            return measure_control_variate_parameters(objective, new_log_probabilities, new_log_probability_mass)
         placement_kl = float(
             placement_kl_from_per_step_kl(
                 exact_categorical_kl(objective.old_log_probability_mass, new_log_probability_mass)
@@ -358,13 +412,25 @@ class ReinforceKlRadiusUpdateRule:
             per_step_log_ratio=new_log_probabilities - objective.old_log_probabilities,
         )
 
+    @staticmethod
+    def same_batch_gain_at_old_parameters(objective: SameBatchObjective) -> float:
+        if objective.sample_weights is not None:
+            return float((objective.sample_weights * objective.scaled_rewards).sum())
+        return float((torch.ones_like(objective.scaled_rewards) * objective.scaled_rewards).mean())
+
+    @staticmethod
+    def gradient_weights(objective: SameBatchObjective, placement_ratio: torch.Tensor) -> torch.Tensor:
+        if objective.gradient_weight_scales is not None:
+            return objective.gradient_weight_scales * placement_ratio * objective.scaled_rewards
+        return placement_ratio * objective.scaled_rewards / (objective.sample_count - 1)
+
     def same_batch_gradient(self, objective: SameBatchObjective, parameters: torch.Tensor) -> torch.Tensor:
         vector_to_parameters(parameters.float(), self.live_parameters)
         current_placement_log_probabilities = self.actor.evaluate_batch_with_log_probability_mass(
             objective.core_action_indices, objective.masks_before_each_step
         )[0].sum(dim=1)
         ratio = (current_placement_log_probabilities.detach() - objective.old_placement_log_probabilities).exp()
-        weights = ratio * objective.scaled_rewards / (objective.sample_count - 1)
+        weights = self.gradient_weights(objective, ratio)
         same_batch_objective = (weights * current_placement_log_probabilities).sum()
         return flat_gradient(same_batch_objective, self.live_parameters).double()
 
@@ -373,17 +439,16 @@ class ReinforceKlRadiusUpdateRule:
     ) -> CandidateMeasurement | None:
         parameters = parameters_to_vector(self.live_parameters).detach().double()
         reached_kl = 0.0
-        reached_gain = 0.0
+        reached_gain = self.same_batch_gain_at_old_parameters(objective)
         final_measurement: CandidateMeasurement | None = None
-        inner_gains: list[float] = []
-        inner_step_lengths: list[float] = []
+        record = InnerWalkRecord()
         increment = self.delta / self.inner_step_count
         for inner_step in range(self.inner_step_count):
             gradient = self.same_batch_gradient(objective, parameters)
             direction = self.accumulate_gradient_and_return_direction(gradient)
             if inner_step == 0:
                 record_first_step_direction_statistics(statistics, gradient, direction)
-            if not bool(direction.any()):
+            if not bool(direction.any()) or not bool(torch.isfinite(direction).all()):
                 break
             line_search = KlRadiusLineSearch(
                 lambda candidate: self.measure_parameters(objective, candidate), parameters, direction
@@ -394,20 +459,21 @@ class ReinforceKlRadiusUpdateRule:
             gains = [candidate.measurement.same_batch_gain for candidate in candidates]
             if inner_step == 0:
                 statistics["step_gains"] = gains
-            best_candidate = candidates[max(range(len(candidates)), key=gains.__getitem__)]
-            if best_candidate.measurement.same_batch_gain <= reached_gain:
+            best_index = max(range(len(candidates)), key=gains.__getitem__)
+            if gains[best_index] <= reached_gain:
                 break
+            best_candidate = candidates[best_index]
             final_measurement = best_candidate.measurement
             parameters += best_candidate.step_length * direction
             reached_kl = final_measurement.placement_kl
             reached_gain = final_measurement.same_batch_gain
-            inner_gains.append(reached_gain)
-            inner_step_lengths.append(float(best_candidate.step_length))
+            record.exact_gains.append(final_measurement.same_batch_gain)
+            record.step_lengths.append(float(best_candidate.step_length))
             statistics["step_fraction"] = (increment * inner_step + best_candidate.fraction * increment) / self.delta
         vector_to_parameters(parameters.float(), self.live_parameters)
-        statistics["inner_steps"] = len(inner_gains)
-        statistics["inner_gains"] = inner_gains
-        statistics["inner_alphas"] = inner_step_lengths
+        statistics["inner_steps"] = len(record.exact_gains)
+        statistics["inner_gains"] = record.exact_gains
+        statistics["inner_alphas"] = record.step_lengths
         return final_measurement
 
     def accumulate_gradient_and_return_direction(self, gradient: torch.Tensor) -> torch.Tensor:
@@ -429,6 +495,8 @@ class ReinforceKlRadiusUpdateRule:
         recent_mean = sum(self.mean_latencies[-window:]) / window
         earlier_mean = sum(self.mean_latencies[-2 * window : -window]) / window
         ratio = recent_mean / earlier_mean
+        if not self.adapts_kl_delta_to_mean_latency:
+            return ratio
         if ratio < IMPROVED_MEAN_LATENCY_RATIO:
             self.delta = min(self.delta * DELTA_GROWTH_FACTOR, self.kl_delta_maximum)
         elif ratio >= 1.0:
