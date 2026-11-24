@@ -3,13 +3,18 @@ from __future__ import annotations
 import logging
 import math
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 
 import torch
 from torch.nn.utils import parameters_to_vector, vector_to_parameters
 
-from core_placement_reinforce.run_settings import read_float_setting, read_integer_setting, read_string_setting
+from core_placement_reinforce.run_settings import (
+    read_boolean_setting,
+    read_float_setting,
+    read_integer_setting,
+    read_string_setting,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -54,6 +59,9 @@ ADAM_DIRECTION_RULE = "adam"
 EXACT_NATURAL_GRADIENT_DIRECTION_RULE = "exact_natural_gradient"
 DIRECTION_RULES = (ADAM_DIRECTION_RULE, EXACT_NATURAL_GRADIENT_DIRECTION_RULE)
 DISTRIBUTION_PARAMETERS_PER_TILE = 4
+ALTERNATING_HALF_BATCH_WALK_SETTING_KEY = "alternating_half_batch_walk"
+DEFAULT_WALKS_WITH_ALTERNATING_HALF_BATCHES = False
+HALF_BATCH_COUNT = 2
 
 
 def no_op_update_statistics() -> dict[str, object]:
@@ -69,9 +77,11 @@ def no_op_update_statistics() -> dict[str, object]:
         "step_gains": [],
         "step_estimator_gain": 0.0,
         "step_estimator_gains": [],
+        "step_judged_gains": [],
         "inner_steps": 0,
         "inner_gains": [],
         "inner_estimator_gains": [],
+        "inner_judged_gains": [],
         "inner_alphas": [],
         "entropy": 0.0,
         "joint_entropy": 0.0,
@@ -236,11 +246,20 @@ def tile_fisher_blocks(log_probability_mass: torch.Tensor, score_jacobian: torch
     return second_moment - torch.einsum("bta,btc->tac", mean_score, mean_score) / sample_count
 
 
+def half_batch_sample_masks(sample_count: int) -> tuple[torch.Tensor, torch.Tensor] | None:
+    first_half_size = sample_count // HALF_BATCH_COUNT
+    if min(first_half_size, sample_count - first_half_size) < MINIMUM_SAMPLES_FOR_LEAVE_ONE_OUT:
+        return None
+    is_in_first_half = torch.arange(sample_count) < first_half_size
+    return is_in_first_half, ~is_in_first_half
+
+
 @dataclass(frozen=True)
 class CandidateMeasurement:
     placement_kl: float
     same_batch_gain: float
     estimator_gain: float
+    judging_gains: tuple[float, ...]
     new_log_probability_mass: torch.Tensor
     per_step_log_ratio: torch.Tensor
 
@@ -335,6 +354,14 @@ class KlRadiusLineSearch:
         return found
 
 
+@dataclass
+class InnerWalkRecord:
+    exact_gains: list[float] = field(default_factory=list)
+    estimator_gains: list[float] = field(default_factory=list)
+    judged_gains: list[float] = field(default_factory=list)
+    step_lengths: list[float] = field(default_factory=list)
+
+
 @dataclass(frozen=True)
 class SameBatchObjective:
     core_action_indices: torch.Tensor
@@ -344,6 +371,7 @@ class SameBatchObjective:
     old_placement_log_probabilities: torch.Tensor
     scaled_rewards: torch.Tensor
     sample_count: int
+    half_batch_masks: tuple[torch.Tensor, torch.Tensor] | None
 
 
 class ReinforceKlRadiusUpdateRule:
@@ -370,6 +398,9 @@ class ReinforceKlRadiusUpdateRule:
         if self.direction_rule not in DIRECTION_RULES:
             message = f"direction_rule must be one of {DIRECTION_RULES}, got {self.direction_rule!r}"
             raise ValueError(message)
+        self.walks_with_alternating_half_batches = read_boolean_setting(
+            settings, ALTERNATING_HALF_BATCH_WALK_SETTING_KEY, default=DEFAULT_WALKS_WITH_ALTERNATING_HALF_BATCHES
+        )
         self.recent_rewards: deque[float] = deque(maxlen=max(self.batch_size, REWARD_SCALE_SAMPLE_COUNT))
         self.delta_window_update_count = max(1, round(DELTA_WINDOW_SAMPLE_COUNT / self.batch_size))
         self.distribution_log_every_update_count = max(1, DISTRIBUTION_LOG_SAMPLE_COUNT // self.batch_size)
@@ -394,6 +425,7 @@ class ReinforceKlRadiusUpdateRule:
             SAME_BATCH_ESTIMATOR_SETTING_KEY: self.same_batch_estimator,
             CONFIDENCE_BOUND_STANDARD_ERRORS_SETTING_KEY: self.confidence_bound_standard_errors,
             DIRECTION_RULE_SETTING_KEY: self.direction_rule,
+            ALTERNATING_HALF_BATCH_WALK_SETTING_KEY: self.walks_with_alternating_half_batches,
         }
 
     def sample_rollout_batch(self, batch_size: int) -> RolloutBatch:
@@ -452,6 +484,9 @@ class ReinforceKlRadiusUpdateRule:
             old_placement_log_probabilities=old_log_probabilities.sum(dim=1),
             scaled_rewards=scaled,
             sample_count=finite_rewards.numel(),
+            half_batch_masks=half_batch_sample_masks(finite_rewards.numel())
+            if self.walks_with_alternating_half_batches
+            else None,
         )
         final_measurement = self.walk_kl_radius(objective, statistics)
         if final_measurement is None:
@@ -478,10 +513,12 @@ class ReinforceKlRadiusUpdateRule:
             )
         )
         ratio = (new_log_probabilities.sum(dim=1) - objective.old_placement_log_probabilities).exp()
+        estimator_gain = float(self.estimate(ratio, objective.scaled_rewards).gain)
         return CandidateMeasurement(
             placement_kl=placement_kl,
             same_batch_gain=float((ratio * objective.scaled_rewards).mean()),
-            estimator_gain=float(self.estimate(ratio, objective.scaled_rewards).gain),
+            estimator_gain=estimator_gain,
+            judging_gains=self.judging_gains(objective, ratio, estimator_gain),
             new_log_probability_mass=new_log_probability_mass,
             per_step_log_ratio=new_log_probabilities - objective.old_log_probabilities,
         )
@@ -491,17 +528,48 @@ class ReinforceKlRadiusUpdateRule:
             self.same_batch_estimator, placement_ratio, scaled_rewards, self.confidence_bound_standard_errors
         )
 
-    def same_batch_gradient(self, objective: SameBatchObjective, parameters: torch.Tensor) -> torch.Tensor:
+    def judging_gains(
+        self, objective: SameBatchObjective, placement_ratio: torch.Tensor, estimator_gain: float
+    ) -> tuple[float, ...]:
+        if objective.half_batch_masks is None:
+            return (estimator_gain,)
+        return tuple(
+            float(self.estimate(placement_ratio[half_mask], objective.scaled_rewards[half_mask]).gain)
+            for half_mask in objective.half_batch_masks
+        )
+
+    def judging_gains_at_old_parameters(self, objective: SameBatchObjective) -> tuple[float, ...]:
+        unit_ratio = torch.ones_like(objective.scaled_rewards)
+        return self.judging_gains(
+            objective, unit_ratio, float(self.estimate(unit_ratio, objective.scaled_rewards).gain)
+        )
+
+    def direction_gradient_weights(
+        self, objective: SameBatchObjective, placement_ratio: torch.Tensor, direction_sample_mask: torch.Tensor | None
+    ) -> torch.Tensor:
+        if direction_sample_mask is None:
+            return self.estimate(placement_ratio, objective.scaled_rewards).gradient_weights
+        weights = torch.zeros_like(placement_ratio)
+        weights[direction_sample_mask] = self.estimate(
+            placement_ratio[direction_sample_mask], objective.scaled_rewards[direction_sample_mask]
+        ).gradient_weights
+        return weights
+
+    def same_batch_gradient(
+        self, objective: SameBatchObjective, parameters: torch.Tensor, direction_sample_mask: torch.Tensor | None
+    ) -> torch.Tensor:
         vector_to_parameters(parameters.float(), self.live_parameters)
         current_placement_log_probabilities = self.actor.evaluate_batch_with_log_probability_mass(
             objective.core_action_indices, objective.masks_before_each_step
         )[0].sum(dim=1)
         ratio = (current_placement_log_probabilities.detach() - objective.old_placement_log_probabilities).exp()
-        weights = self.estimate(ratio, objective.scaled_rewards).gradient_weights
+        weights = self.direction_gradient_weights(objective, ratio, direction_sample_mask)
         same_batch_objective = (weights * current_placement_log_probabilities).sum()
         return flat_gradient(same_batch_objective, self.live_parameters).double()
 
-    def exact_natural_gradient_direction(self, objective: SameBatchObjective, parameters: torch.Tensor) -> torch.Tensor:
+    def exact_natural_gradient_direction(
+        self, objective: SameBatchObjective, parameters: torch.Tensor, direction_sample_mask: torch.Tensor | None
+    ) -> torch.Tensor:
         vector_to_parameters(parameters.float(), self.live_parameters)
         tile_distribution = self.actor.router_scoring_network.tile_distribution_network.compute_tile_distribution(
             self.actor.tile_features
@@ -517,7 +585,7 @@ class ReinforceKlRadiusUpdateRule:
             log_probability_mass.gather(-1, objective.core_action_indices.unsqueeze(-1)).squeeze(-1).sum(dim=1)
         )
         ratio = (placement_log_probabilities.detach() - objective.old_placement_log_probabilities).exp()
-        weights = self.estimate(ratio, objective.scaled_rewards).gradient_weights.detach()
+        weights = self.direction_gradient_weights(objective, ratio, direction_sample_mask).detach()
         distribution_parameter_gradient = torch.autograd.grad(
             (weights * placement_log_probabilities).sum(), distribution_parameter_leaf
         )[0]
@@ -535,18 +603,15 @@ class ReinforceKlRadiusUpdateRule:
     ) -> CandidateMeasurement | None:
         parameters = parameters_to_vector(self.live_parameters).detach().double()
         reached_kl = 0.0
-        reached_estimator_gain = float(
-            self.estimate(torch.ones_like(objective.scaled_rewards), objective.scaled_rewards).gain
-        )
+        reached_judging_gains = self.judging_gains_at_old_parameters(objective)
         final_measurement: CandidateMeasurement | None = None
-        inner_gains: list[float] = []
-        inner_estimator_gains: list[float] = []
-        inner_step_lengths: list[float] = []
+        record = InnerWalkRecord()
         increment = self.delta / self.inner_step_count
         for inner_step in range(self.inner_step_count):
-            gradient = self.same_batch_gradient(objective, parameters)
+            direction_sample_mask, judging_index = direction_mask_and_judging_index(objective, inner_step)
+            gradient = self.same_batch_gradient(objective, parameters, direction_sample_mask)
             direction = (
-                self.exact_natural_gradient_direction(objective, parameters)
+                self.exact_natural_gradient_direction(objective, parameters, direction_sample_mask)
                 if self.direction_rule == EXACT_NATURAL_GRADIENT_DIRECTION_RULE
                 else self.accumulate_gradient_and_return_direction(gradient)
             )
@@ -560,26 +625,30 @@ class ReinforceKlRadiusUpdateRule:
             candidates = line_search.candidates(
                 RadiusTarget(floor=increment * inner_step, increment=increment, reached_kl=reached_kl)
             )
-            estimator_gains = [candidate.measurement.estimator_gain for candidate in candidates]
+            judged_gains = [candidate.measurement.judging_gains[judging_index] for candidate in candidates]
             if inner_step == 0:
                 statistics["step_gains"] = [candidate.measurement.same_batch_gain for candidate in candidates]
-                statistics["step_estimator_gains"] = estimator_gains
-            best_candidate = candidates[max(range(len(candidates)), key=estimator_gains.__getitem__)]
-            if best_candidate.measurement.estimator_gain <= reached_estimator_gain:
+                statistics["step_estimator_gains"] = [candidate.measurement.estimator_gain for candidate in candidates]
+                statistics["step_judged_gains"] = judged_gains
+            best_index = max(range(len(candidates)), key=judged_gains.__getitem__)
+            if judged_gains[best_index] <= reached_judging_gains[judging_index]:
                 break
+            best_candidate = candidates[best_index]
             final_measurement = best_candidate.measurement
             parameters += best_candidate.step_length * direction
             reached_kl = final_measurement.placement_kl
-            reached_estimator_gain = final_measurement.estimator_gain
-            inner_gains.append(final_measurement.same_batch_gain)
-            inner_estimator_gains.append(reached_estimator_gain)
-            inner_step_lengths.append(float(best_candidate.step_length))
+            reached_judging_gains = final_measurement.judging_gains
+            record.exact_gains.append(final_measurement.same_batch_gain)
+            record.estimator_gains.append(final_measurement.estimator_gain)
+            record.judged_gains.append(final_measurement.judging_gains[judging_index])
+            record.step_lengths.append(float(best_candidate.step_length))
             statistics["step_fraction"] = (increment * inner_step + best_candidate.fraction * increment) / self.delta
         vector_to_parameters(parameters.float(), self.live_parameters)
-        statistics["inner_steps"] = len(inner_gains)
-        statistics["inner_gains"] = inner_gains
-        statistics["inner_estimator_gains"] = inner_estimator_gains
-        statistics["inner_alphas"] = inner_step_lengths
+        statistics["inner_steps"] = len(record.exact_gains)
+        statistics["inner_gains"] = record.exact_gains
+        statistics["inner_estimator_gains"] = record.estimator_gains
+        statistics["inner_judged_gains"] = record.judged_gains
+        statistics["inner_alphas"] = record.step_lengths
         return final_measurement
 
     def accumulate_gradient_and_return_direction(self, gradient: torch.Tensor) -> torch.Tensor:
@@ -606,6 +675,12 @@ class ReinforceKlRadiusUpdateRule:
         elif ratio >= 1.0:
             self.delta = max(self.delta * DELTA_SHRINK_FACTOR, DELTA_FLOOR)
         return ratio
+
+
+def direction_mask_and_judging_index(objective: SameBatchObjective, inner_step: int) -> tuple[torch.Tensor | None, int]:
+    if objective.half_batch_masks is None:
+        return None, 0
+    return objective.half_batch_masks[inner_step % HALF_BATCH_COUNT], (inner_step + 1) % HALF_BATCH_COUNT
 
 
 def record_first_step_direction_statistics(

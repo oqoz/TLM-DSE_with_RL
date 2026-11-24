@@ -40,6 +40,7 @@ ALLOWED_CONFIG_KEYS = frozenset(
         "same_batch_estimator",
         "confidence_bound_standard_errors",
         "direction_rule",
+        "alternating_half_batch_walk",
         "sim_timeout",
     }
 )
