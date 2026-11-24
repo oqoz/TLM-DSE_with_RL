@@ -4,13 +4,13 @@
 
 Commit hash of current implementation:
 
-`786347432feaccfbd1136fd5c0ec9d93aa1b15eb` (branch `cycle-level-latency-critic`, from `exact-objective-fixed-radius` at `4369c9a`)
+`8aa6549c9430bb153440966e48585c2bb12ab36d` (branch `cycle-level-latency-critic`, from `exact-objective-fixed-radius` at `4369c9a`)
 
 Brief summary and result explaination of this experiment (4-5 lines):
 
-The exact-objective walk of `exact-objective-fixed-radius` ($L$, Adam, $K = 5$, fixed $\delta = 0.07$, no clip) and the fast_sim PPO (joint-ratio clip $\varepsilon_{\mathrm{clip}} = 0.6$) with the new switch `latency_critic: link_load`: a critic $Q(y)$ predicts each placement's latency from its largest XY link load, the routing order and the multicast tree sharing being chosen by a posterior over the run's past evaluations, and the update uses the batch residuals $R_i - Q(y_i)$ plus $M = 1{,}024$ free samples from $\pi_{\mathrm{old}}$ scored only by the critic (a control variate: the expectation stays $J(\theta) - J(\theta_{\mathrm{old}})$, only the variance changes).
+The exact-objective walk of `exact-objective-fixed-radius` ($L$, Adam, $K = 5$, fixed $\delta = 0.07$, no clip) and the fast_sim PPO (joint-ratio clip $\varepsilon_{\mathrm{clip}} = 0.6$) with the link-load critic (`optimizer: reinforce_link_load_critic` and `ppo_link_load_critic`; every rule takes a critic and `<algorithm>_link_load_critic` selects it for grpo, ppo, gspo, tapo, reinforce, prior_work and prior_work_sequential, the bare name keeps the batch mean and standard deviation): a critic $Q(y)$ predicts each placement's latency from its largest XY link load, the routing order and the multicast tree sharing being chosen by a posterior over the run's past evaluations, and the update uses the batch residuals $R_i - Q(y_i)$ plus $M = 1{,}024$ free samples from $\pi_{\mathrm{old}}$ scored only by the critic (a control variate: the expectation stays $J(\theta) - J(\theta_{\mathrm{old}})$, only the variance changes).
 Why: on 576 fast_sim-scored placements resampled from the logged policies of seeds 1 and 4 (updates 1–300), the critic calibrated on earlier updates left 34–80% of the within-batch reward variance (within-batch $r$ 0.65–0.82; about 100% left at convergence), the same as an event-driven packet-level model at 24 ms per placement, while a cycle-level replica of the simulator left 0.2–13% but costs 277 ms per placement, about as much as fast_sim. The user chose to run the cheapest critic and to drop the critic idea if it does not help.
-Result (case B, seeds 1–15, 400 updates; the same runs without the critic in brackets). REINFORCE (lab2, `configs/link_load_critic_reinforce_t2a_s1`): 0 trapped seeds [2: seed 4 at 9,540, seed 15 at 9,900; with the critic 7,490 and 7,490], final best mean 7,501 [7,820], worst 7,570 [9,900], 14/15 reached the +2% target 7,548 [8/15] at 10,240–18,816 evaluations, median over all seeds 13,504 [19,904]; median best at update 40 8,410 [9,600], at update 100 7,860 [7,920]; seed 12 found 7,340, below the known best 7,400. PPO (lab1, `configs/link_load_critic_ppo_t2a_s1`): 0 trapped [0], final best mean 7,535 [7,552], 9/15 reached [5/15] at 7,744–11,392 evaluations, median 10,496 [>25,600]; median best at update 40 8,200 [11,400]; seed 13 found 7,350. The critic's within-batch correlation with the simulator (median over updates and seeds, REINFORCE / PPO) was 0.81 / 0.80 in updates 2–50 (residual variance 36% / 37%), 0.65 / 0.24 in updates 51–150 and 0.19 / 0.16 in updates 151–300 (residual variance about 100%), so the gain comes from the early updates where the trapping fork lies. The posterior's top hypothesis was XY routing with shared tree links in 94% / 76% of the updates.
+Result (case B, seeds 1–15, 400 updates, run at `7863474` with the former config key `latency_critic: link_load`; the same runs without the critic in brackets; the current code repeats the first 3 updates of seed 4 exactly for REINFORCE and to $10^{-7}$ in the loss for PPO, whose batch standard deviation is now taken in float32 like the critic-free PPO). REINFORCE (lab2, `configs/link_load_critic_reinforce_t2a_s1`): 0 trapped seeds [2: seed 4 at 9,540, seed 15 at 9,900; with the critic 7,490 and 7,490], final best mean 7,501 [7,820], worst 7,570 [9,900], 14/15 reached the +2% target 7,548 [8/15] at 10,240–18,816 evaluations, median over all seeds 13,504 [19,904]; median best at update 40 8,410 [9,600], at update 100 7,860 [7,920]; seed 12 found 7,340, below the known best 7,400. PPO (lab1, `configs/link_load_critic_ppo_t2a_s1`): 0 trapped [0], final best mean 7,535 [7,552], 9/15 reached [5/15] at 7,744–11,392 evaluations, median 10,496 [>25,600]; median best at update 40 8,200 [11,400]; seed 13 found 7,350. The critic's within-batch correlation with the simulator (median over updates and seeds, REINFORCE / PPO) was 0.81 / 0.80 in updates 2–50 (residual variance 36% / 37%), 0.65 / 0.24 in updates 51–150 and 0.19 / 0.16 in updates 151–300 (residual variance about 100%), so the gain comes from the early updates where the trapping fork lies. The posterior's top hypothesis was XY routing with shared tree links in 94% / 76% of the updates.
 
 ## Variables
 
@@ -63,7 +63,7 @@ Write variables and their meaning/definitions here:
 | $\hat a_h, \hat b_h, R^2_h$ | weighted least-squares slope, intercept and coefficient of determination of $\lambda_i$ on $\ell_h(y_i)$ over $\mathcal{D}_{<u}$ |
 | $P(h \mid \mathcal{D}_{<u})$ | posterior of $h$ under a uniform prior and a Zellner g-prior with $g = n_{\mathrm{eff}} = \sum_i w_i$ |
 | $Q(y)$ | critic reward, $-\sum_h P(h \mid \mathcal{D}_{<u})\,(\hat a_h \ell_h(y) + \hat b_h)$ |
-| $M$ | `latency_critic_free_samples` $= 1{,}024$ free samples $\tilde y_j \sim \pi_{\mathrm{old}}$ per update, never simulated |
+| $M$ | $1{,}024$ (`LINK_LOAD_CRITIC_FREE_SAMPLE_COUNT`) free samples $\tilde y_j \sim \pi_{\mathrm{old}}$ per update, never simulated |
 | $\tilde\rho_j(\theta)$ | importance ratio of free sample $\tilde y_j$ |
 | $\hat A^{\mathrm{res}}_i, \tilde A_j$ | scaled advantages of the batch residuals and of the free samples' critic rewards |
 | $L_{\mathrm{CV}}(\theta)$ | control-variate estimate of the same gain as $L$ |
@@ -140,7 +140,7 @@ $$
 \boxed{\,\max_{\theta}\ \hat L_\star(\theta)\quad \text{subject to}\quad D(\theta) \le \delta\,}
 $$
 
-With `latency_critic: link_load` (this branch) the walk maximizes, from update 2 on, the control-variate estimate instead of $L$:
+With `optimizer: reinforce_link_load_critic` (this branch) the walk maximizes, from update 2 on, the control-variate estimate instead of $L$:
 
 $$
 \ell_h(y) = \tau_{\mathrm{NoC}}\,\max_{e}\ \sum_f n_f\,\big|\{\,e \in \mathcal{T}_{f,h}(y)\,\}\big|,\qquad
@@ -157,7 +157,7 @@ $$
 
 The critic is fitted on $\mathcal{D}_{<u}$ only, so $Q$ does not depend on the current batch and $\mathbb{E}[L_{\mathrm{CV}}(\theta)] = \mathbb{E}[L(\theta)]$: the term over the batch carries what the critic misses and the free-sample term carries the critic's own landscape with $M \gg B$ samples. $D$ is still taken over the $B$ evaluated samples only. In update 1 (no data yet) the walk uses $L$.
 
-PPO with the same switch minimizes $-\frac{1}{B}\sum_i \min(\rho_i A_i, \operatorname{clip}(\rho_i, 1 \pm \varepsilon) A_i) - \frac{1}{M}\sum_j \min(\tilde\rho_j \tilde A_j, \operatorname{clip}(\tilde\rho_j, 1 \pm \varepsilon)\tilde A_j)$ over its 5 epochs, with $A_i$ and $\tilde A_j$ as above but divided by the batch reward standard deviation instead of $s$; `approx_kl` is measured on the batch only.
+`ppo_link_load_critic` minimizes $-\frac{1}{B}\sum_i \min(\rho_i A_i, \operatorname{clip}(\rho_i, 1 \pm \varepsilon) A_i) - \frac{1}{M}\sum_j \min(\tilde\rho_j \tilde A_j, \operatorname{clip}(\tilde\rho_j, 1 \pm \varepsilon)\tilde A_j)$ over its 5 epochs, with $A_i$ and $\tilde A_j$ as above but divided by the batch reward standard deviation instead of $s$; `approx_kl` is measured on the batch only. The other `_link_load_critic` variants weight each sample's clipped objective, averaged over its steps (GRPO, GSPO, TAPO) or over its tiles and summed over the two axes (prior work), by $1/B$ on the batch and $1/M$ on the free samples, with $A_i$ and $\tilde A_j$ divided by the rule's own reward scale (the batch population standard deviation; for prior work the unbiased one, then clamped to $\pm 10$). The logged `critic_*` statistics describe the posterior used in the update, before the batch is added.
 
 The logged `loss` is $-L(\theta_{\mathrm{new}})$ for every variant (with the critic, $-L_{\mathrm{CV}}$); `step_gain`, `step_gains` and `inner_gains` are $L$, and `step_estimator_gain`, `step_estimator_gains` and `inner_estimator_gains` are $\hat L_\star$.
 
