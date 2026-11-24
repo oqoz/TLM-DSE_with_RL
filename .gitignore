@@ -16,3 +16,4 @@ simulator/
 results/
 src/core_placement_reinforce/problem/nettlm/
 configs/
+BUILD.md
