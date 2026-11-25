@@ -113,6 +113,10 @@ def maximum_link_loads(
     return maxima
 
 
+def all_rewards_equal(rewards: torch.Tensor) -> bool:
+    return bool((rewards == rewards[0]).all())
+
+
 def flits_of_flow(byte_count: int) -> int:
     packet_count = math.ceil(byte_count / PACKET_PAYLOAD_BYTES)
     return sum(
@@ -176,7 +180,7 @@ class LinkLoadLatencyCritic:
 
     def critic_samples(self, rollout: RolloutBatch, rewards: torch.Tensor, reward_scale: float) -> CriticSamples:
         self.last_batch_statistics = {}
-        if not self.is_ready or reward_scale <= 0.0:
+        if not self.is_ready or reward_scale <= 0.0 or all_rewards_equal(rewards):
             return evaluated_samples_only(rollout, centred_and_scaled(rewards, reward_scale), self.statistics())
         batch_rewards = rewards.double()
         residuals = batch_rewards - self.critic_rewards(rollout)
