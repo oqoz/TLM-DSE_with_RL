@@ -4,7 +4,7 @@
 
 > Commit hash of current implementation:
 
-`869782ab18a01016f72d25d323c7390bdeb5b16a` (`main`, merge of branch `cycle-level-latency-critic`)
+`ede44fab69887e7daf59f6346c0c3c5adac0eb8d` (`main`)
 
 ## Summary and result explaination of this experiment
 
@@ -74,7 +74,7 @@ P(h \mid \mathcal{D}) \propto \big(1 + n_{\mathrm{eff}}(1 - R^2_h)\big)^{-\frac{
 Q(y) = -\sum_h P(h \mid \mathcal{D})\big(\hat a_h\, \ell_h(y) + \hat b_h\big)
 $$
 
-where $c_{f,h}(e; y)$ counts how often flow $f$'s XY (or YX) multicast uses link $e$ under $h$. In update 1 ($\mathcal{D}$ empty) the link-load critic acts as the baseline.
+where $c_{f,h}(e; y)$ counts how often flow $f$'s XY (or YX) multicast uses link $e$ under $h$. In update 1 ($\mathcal{D}$ empty), and in any group whose measured rewards are all equal, the link-load critic acts as the baseline (zero advantages, $M = 0$); the group is still added to $\mathcal{D}$.
 
 Advantages and objective:
 
