@@ -31,6 +31,7 @@ CASE_FILE_NAME = "case.json"
 TLM_SIMULATOR_GIT_URL = "https://github.com/oqoz/tlm-simulator.git"
 TLM_SIMULATOR_BINARY_NAME = "tlm_sim"
 CARGO_INSTALLED_BINARY_DIRECTORY_NAME = "bin"
+INSTALLED_REVISION_FILE_SUFFIX = ".revision"
 SIMULATION_TIME_LINE_PATTERN = re.compile(r"^Total simulation time: (\S+) ns$", re.MULTILINE)
 
 
@@ -186,15 +187,30 @@ def parse_simulation_time_ns(stdout: str) -> float:
     return latency_ns if math.isfinite(latency_ns) and latency_ns >= 0.0 else math.inf
 
 
-def install_tlm_simulator_binary_with_cargo_if_missing(binary_path: Path) -> None:
+def installed_revision_file_path(binary_path: Path) -> Path:
+    return binary_path.with_name(f"{binary_path.name}{INSTALLED_REVISION_FILE_SUFFIX}")
+
+
+def read_installed_tlm_simulator_revision(binary_path: Path) -> str | None:
+    revision_file_path = installed_revision_file_path(binary_path)
+    if not revision_file_path.is_file():
+        return None
+    return revision_file_path.read_text(encoding="utf-8").strip() or None
+
+
+def install_tlm_simulator_binary_with_cargo_if_missing(binary_path: Path, pinned_revision: str | None) -> None:
     if binary_path.is_file():
         return
+    if pinned_revision is None:
+        message = f"{binary_path} does not exist; set simulator_revision to the tlm-simulator commit to install"
+        raise ValueError(message)
     cargo_path = shutil.which("cargo")
     if cargo_path is None:
         message = f"{binary_path} does not exist and cargo is not on PATH to install {TLM_SIMULATOR_GIT_URL}"
         raise FileNotFoundError(message)
     binary_path.parent.mkdir(parents=True, exist_ok=True)
-    logger.info("Installing %s from %s into %s", TLM_SIMULATOR_BINARY_NAME, TLM_SIMULATOR_GIT_URL, binary_path)
+    logger.info("Installing simulator")
+    logger.info("  source=%s revision=%s binary=%s", TLM_SIMULATOR_GIT_URL, pinned_revision, binary_path)
     with tempfile.TemporaryDirectory(prefix="cargo_install_", dir=binary_path.parent) as cargo_install_root:
         subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
             [
@@ -203,10 +219,13 @@ def install_tlm_simulator_binary_with_cargo_if_missing(binary_path: Path) -> Non
                 "--locked",
                 "--git",
                 TLM_SIMULATOR_GIT_URL,
+                "--rev",
+                pinned_revision,
                 "--root",
                 cargo_install_root,
                 TLM_SIMULATOR_BINARY_NAME,
             ],
             check=True,
         )
+        installed_revision_file_path(binary_path).write_text(f"{pinned_revision}\n", encoding="utf-8")
         Path(cargo_install_root, CARGO_INSTALLED_BINARY_DIRECTORY_NAME, TLM_SIMULATOR_BINARY_NAME).replace(binary_path)

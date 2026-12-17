@@ -1,5 +1,5 @@
 case: presets/case_A.json
-binary_path: sim/tlm_sim
+simulator_revision: "79944331a09c3a6d890c0cc105b2689b0d56d671"
 output_dir: results
 sim_timeout: 300.0
 

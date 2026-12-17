@@ -25,7 +25,12 @@ from core_placement_reinforce.run.run_artifacts import (
     save_run_metadata,
     write_multi_run_summary,
 )
-from core_placement_reinforce.run.run_configuration import load_run_config, resolve_path, resolve_processor_budget
+from core_placement_reinforce.run.run_configuration import (
+    SIMULATOR_BINARY_PATH,
+    load_run_config,
+    resolve_path,
+    resolve_processor_budget,
+)
 from core_placement_reinforce.run.terminal_progress_display import (
     PROGRESS_LOG_FILE_NAME,
     RunProgressSource,
@@ -170,7 +175,7 @@ def report_batch_results(batch_root: Path, summaries: list[RunSummary]) -> None:
 def run_from_config_path(config_path: Path) -> int:
     started_at_monotonic_seconds = time.monotonic()
     config = load_run_config(config_path)
-    problem_source = build_tlm_simulator_problem_source_from_config(config)
+    problem_source = build_tlm_simulator_problem_source_from_config(config, SIMULATOR_BINARY_PATH)
     problem_source.install_binary_with_cargo_if_missing()
     batch_root = create_batch_root(config, config_path)
     tile_graph = TileList.from_layer_group(problem_source.layer_group()).tile_graph
@@ -189,6 +194,7 @@ def run_from_config_path(config_path: Path) -> int:
             reproducibility=reproducibility,
             run_specs=run_specs,
             config_path=config_path,
+            installed_simulator_revision=problem_source.installed_simulator_revision(),
         )
     )
     logger.info("Training")

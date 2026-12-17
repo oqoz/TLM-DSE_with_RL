@@ -13,6 +13,7 @@ from core_placement_reinforce.problem.tlm_simulator.evaluator import (
     TlmSimulatorEvaluator,
     TlmSimulatorSettings,
     install_tlm_simulator_binary_with_cargo_if_missing,
+    read_installed_tlm_simulator_revision,
 )
 from core_placement_reinforce.problem.tlm_simulator.json_values import read_json_object_file
 
@@ -24,26 +25,24 @@ if TYPE_CHECKING:
 
 CASE_SETTING_KEY = "case"
 GROUP_SETTING_KEY = "group"
-BINARY_PATH_SETTING_KEY = "binary_path"
+SIMULATOR_REVISION_SETTING_KEY = "simulator_revision"
 
 
 @dataclass(frozen=True)
 class TlmSimulatorProblemSource:
     case_path: Path
     group_id: str
-    binary_path: Path | None = None
+    binary_path: Path
+    pinned_simulator_revision: str | None
 
     def hardware(self) -> Hardware:
         return read_case_hardware(read_json_object_file(self.case_path))
 
     def install_binary_with_cargo_if_missing(self) -> None:
-        install_tlm_simulator_binary_with_cargo_if_missing(self.required_binary_path())
+        install_tlm_simulator_binary_with_cargo_if_missing(self.binary_path, self.pinned_simulator_revision)
 
-    def required_binary_path(self) -> Path:
-        if self.binary_path is None:
-            message = f"set {BINARY_PATH_SETTING_KEY} to the path of the tlm_sim binary"
-            raise ValueError(message)
-        return self.binary_path
+    def installed_simulator_revision(self) -> str | None:
+        return read_installed_tlm_simulator_revision(self.binary_path)
 
     def layer_group(self) -> LayerGroup:
         return read_case_layer_group(select_case_layer_group(read_json_object_file(self.case_path), self.group_id))
@@ -55,7 +54,7 @@ class TlmSimulatorProblemSource:
             TlmSimulatorSettings(
                 case_path=self.case_path,
                 group_id=self.group_id,
-                binary_path=self.required_binary_path(),
+                binary_path=self.binary_path,
                 tile_graph=tile_graph,
                 timeout_seconds=timeout_seconds,
             ),
@@ -68,12 +67,15 @@ def read_requested_group_id(config: Mapping[str, object]) -> str | None:
     return None if group_id is None else str(group_id)
 
 
-def build_tlm_simulator_problem_source_from_config(config: Mapping[str, object]) -> TlmSimulatorProblemSource:
+def build_tlm_simulator_problem_source_from_config(
+    config: Mapping[str, object], binary_path: Path
+) -> TlmSimulatorProblemSource:
     case_path = Path(str(config[CASE_SETTING_KEY])).resolve()
-    binary_path = config.get(BINARY_PATH_SETTING_KEY)
     group_data = select_case_layer_group(read_json_object_file(case_path), read_requested_group_id(config))
+    pinned_simulator_revision = config.get(SIMULATOR_REVISION_SETTING_KEY)
     return TlmSimulatorProblemSource(
         case_path=case_path,
         group_id=str(group_data["id"]),
-        binary_path=Path(str(binary_path)).resolve() if binary_path else None,
+        binary_path=binary_path,
+        pinned_simulator_revision=None if pinned_simulator_revision is None else str(pinned_simulator_revision),
     )

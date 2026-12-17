@@ -11,11 +11,12 @@ logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_CONFIG_FILE_NAME = "config.yaml"
+SIMULATOR_BINARY_PATH = PROJECT_ROOT / "sim" / "tlm_sim"
 ALLOWED_CONFIG_KEYS = frozenset(
     {
         "case",
         "group",
-        "binary_path",
+        "simulator_revision",
         "output_dir",
         "seed",
         "runs",
@@ -39,7 +40,7 @@ ALLOWED_CONFIG_KEYS = frozenset(
         "sim_timeout",
     }
 )
-PATH_CONFIG_KEYS = ("case", "binary_path", "output_dir")
+PATH_CONFIG_KEYS = ("case", "output_dir")
 
 
 def default_config_path() -> Path:

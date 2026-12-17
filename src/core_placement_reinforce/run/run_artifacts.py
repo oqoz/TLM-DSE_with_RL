@@ -74,6 +74,7 @@ class RunMetadataInputs:
     reproducibility: dict[str, object]
     run_specs: list[RunSpec]
     config_path: Path
+    installed_simulator_revision: str | None
 
 
 @dataclass(frozen=True)
@@ -128,6 +129,7 @@ def save_run_metadata(inputs: RunMetadataInputs) -> dict[str, object]:
             "config_path": str(inputs.config_path),
             "config": inputs.config,
             "code": code_version(),
+            "simulator_revision": inputs.installed_simulator_revision,
             "reproducibility": inputs.reproducibility,
             "hardware": {
                 "grid_x": inputs.environment.grid_column_count,
