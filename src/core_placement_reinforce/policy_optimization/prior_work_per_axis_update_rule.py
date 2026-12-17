@@ -90,11 +90,10 @@ class SequentialActorAxisProbabilities:
         self.core_block_centre = core_block_centre(actor.core_router_ids, actor.grid_column_count)
         self.grid_axis_x = normalized_axis(actor.grid_column_count)
         self.grid_axis_y = normalized_axis(actor.grid_row_count)
+        self.core_cells = core_cells_of_router_ids(actor.core_router_ids, actor.grid_column_count)
 
     def axis_probabilities(self) -> tuple[torch.Tensor, torch.Tensor]:
-        distribution = self.actor.router_scoring_network.tile_distribution_network.compute_tile_distribution(
-            self.actor.tile_features
-        )
+        distribution = self.actor.tile_distribution()
         location = distribution.loc
         scale = distribution.scale
         probabilities: list[torch.Tensor] = []
@@ -115,17 +114,11 @@ class SequentialActorAxisProbabilities:
     def parameters(self) -> Iterator[torch.nn.Parameter]:
         return self.actor.parameters()
 
-
-class SequentialSamplerWithAxisCells:
-    def __init__(self, axis_actor: SequentialActorAxisProbabilities) -> None:
-        self.axis_actor = axis_actor
-        self.core_cells = core_cells_of_router_ids(axis_actor.actor.core_router_ids, axis_actor.actor.grid_column_count)
-
-    def sample_batch(self, batch_size: int) -> RolloutBatch:
-        rollout = self.axis_actor.actor.sample_batch(batch_size)
+    def sample_batch_with_axis_cells(self, batch_size: int) -> RolloutBatch:
+        rollout = self.actor.sample_batch(batch_size)
         axis_cells = self.core_cells[rollout.core_action_indices]
         with torch.no_grad():
-            old_axis_probabilities = axis_probabilities_at_cells(self.axis_actor, axis_cells)
+            old_axis_probabilities = axis_probabilities_at_cells(self, axis_cells)
         return replace(rollout, axis_cells=axis_cells, old_axis_probabilities=old_axis_probabilities)
 
 

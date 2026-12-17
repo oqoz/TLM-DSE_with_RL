@@ -69,7 +69,6 @@ def run_trial(payload: TrialPayload) -> RunSummary:
     ) as scratch_directory:
         evaluator = payload.problem_source.evaluator(
             tile_graph=tile_list.tile_graph,
-            mode=str(config["sim_mode"]),
             timeout_seconds=read_float_setting(config, "sim_timeout", DEFAULT_SIMULATION_TIMEOUT_SECONDS),
             scratch_directory=Path(scratch_directory),
         )
@@ -89,7 +88,7 @@ def run_trial(payload: TrialPayload) -> RunSummary:
             training_loop.train()
         finally:
             try:
-                training_loop.history.export(training_log_path)
+                training_loop.export_training_log(training_log_path)
                 final_best_directory = training_loop.export_final_best()
             finally:
                 training_loop.shutdown()

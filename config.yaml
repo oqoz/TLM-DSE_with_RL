@@ -1,7 +1,5 @@
-baseline_dir: presets/case_A
-binary_path: simulator/fast_sim
-trusted: true
-sim_mode: tlm
+case: presets/case_A.json
+binary_path: sim/tlm_sim
 output_dir: results
 sim_timeout: 300.0
 

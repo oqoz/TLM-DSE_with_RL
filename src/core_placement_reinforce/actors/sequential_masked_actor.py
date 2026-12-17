@@ -99,6 +99,9 @@ class SequentialMaskedActor(nn.Module):
     def distribution_class_qualified_name(self) -> str:
         return NORMAL_DISTRIBUTION_QUALIFIED_NAME
 
+    def tile_distribution(self) -> torch.distributions.Normal:
+        return self.router_scoring_network.compute_tile_distribution(self.tile_features)
+
     def router_log_density_matrix(self) -> torch.Tensor:
         return self.router_scoring_network.compute_router_log_density_matrix(self.tile_features)
 
@@ -169,9 +172,7 @@ class SequentialMaskedActor(nn.Module):
 
     def distribution_parameters(self) -> dict[str, dict[str, object]]:
         with torch.no_grad():
-            distribution = self.router_scoring_network.tile_distribution_network.compute_tile_distribution(
-                self.tile_features
-            )
+            distribution = self.tile_distribution()
         location = distribution.loc
         scale = distribution.scale
         return {

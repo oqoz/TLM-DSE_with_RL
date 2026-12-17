@@ -10,11 +10,8 @@ from pathlib import Path
 
 from core_placement_reinforce.environment.placement_environment import PlacementEnvironment
 from core_placement_reinforce.policy_optimization.policy_training_loop import DEFAULT_BATCH_SIZE, DEFAULT_UPDATE_COUNT
-from core_placement_reinforce.problem.placement_problem_interface import (
-    DEFAULT_SIMULATOR_IS_TRUSTED,
-    MODE_SUPPORTED_BY_UNTRUSTED_SIMULATOR,
-    SIMULATOR_IS_TRUSTED_SETTING_KEY,
-    load_placement_problem_source,
+from core_placement_reinforce.problem.tlm_simulator.problem_source import (
+    build_tlm_simulator_problem_source_from_config,
 )
 from core_placement_reinforce.result_diagrams.best_latency_by_evaluation_plot import (
     write_best_latency_by_evaluation_svg,
@@ -35,7 +32,7 @@ from core_placement_reinforce.run.terminal_progress_display import (
     TerminalRunProgressDisplay,
 )
 from core_placement_reinforce.run.trial_runner import TrialPayload, run_trial
-from core_placement_reinforce.run_settings import read_boolean_setting, read_integer_setting
+from core_placement_reinforce.run_settings import read_integer_setting
 from core_placement_reinforce.tiles.tile_list import TileList
 
 logger = logging.getLogger(__name__)
@@ -170,27 +167,11 @@ def report_batch_results(batch_root: Path, summaries: list[RunSummary]) -> None:
     )
 
 
-def warn_when_untrusted_simulator_gets_unsupported_mode(config: dict[str, object]) -> None:
-    simulator_is_trusted = read_boolean_setting(
-        config, SIMULATOR_IS_TRUSTED_SETTING_KEY, default=DEFAULT_SIMULATOR_IS_TRUSTED
-    )
-    simulation_mode = str(config["sim_mode"]).strip().lower()
-    if not simulator_is_trusted and simulation_mode != MODE_SUPPORTED_BY_UNTRUSTED_SIMULATOR:
-        logger.warning(
-            "trusted: false runs %s as fast_sim, which supports only sim_mode %s; "
-            "sim_mode %s will make every evaluation fail",
-            config.get("binary_path"),
-            MODE_SUPPORTED_BY_UNTRUSTED_SIMULATOR,
-            simulation_mode,
-        )
-
-
 def run_from_config_path(config_path: Path) -> int:
     started_at_monotonic_seconds = time.monotonic()
     config = load_run_config(config_path)
-    warn_when_untrusted_simulator_gets_unsupported_mode(config)
-    problem_source = load_placement_problem_source(config)
-    problem_source.create_shared_evaluation_resources_before_parallel_runs()
+    problem_source = build_tlm_simulator_problem_source_from_config(config)
+    problem_source.install_binary_with_cargo_if_missing()
     batch_root = create_batch_root(config, config_path)
     tile_graph = TileList.from_layer_group(problem_source.layer_group()).tile_graph
     environment = PlacementEnvironment(hardware=problem_source.hardware(), tile_graph=tile_graph)

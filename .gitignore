@@ -8,12 +8,9 @@ wheels/
 
 # external LLM tools
 /.serena
-presets/
 simulator/
-.systemc/
-.systemc_build/
+sim/
 .cache/
 results/
-src/core_placement_reinforce/problem/nettlm/
 configs/
 BUILD.md

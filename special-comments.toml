@@ -1,6 +1,6 @@
 [[allowed_comments]]
 files = [
-    "src/core_placement_reinforce/problem/nettlm/tlm_simulator_evaluator.py",
+    "src/core_placement_reinforce/problem/tlm_simulator/evaluator.py",
     "src/core_placement_reinforce/run/run_artifacts.py",
 ]
 patterns = [

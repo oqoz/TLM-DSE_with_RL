@@ -17,9 +17,9 @@ from core_placement_reinforce.policy_optimization.clipped_surrogate_update_rules
 from core_placement_reinforce.policy_optimization.prior_work_per_axis_update_rule import (
     PriorWorkPerAxisUpdateRule,
     SequentialActorAxisProbabilities,
-    SequentialSamplerWithAxisCells,
 )
 from core_placement_reinforce.policy_optimization.reinforce_kl_radius_update_rule import ReinforceKlRadiusUpdateRule
+from core_placement_reinforce.problem.tlm_simulator.problem_source import CASE_SETTING_KEY, read_requested_group_id
 from core_placement_reinforce.run_settings import read_string_setting
 
 if TYPE_CHECKING:
@@ -82,7 +82,8 @@ def build_critic(choice: OptimizerChoice, inputs: CriticInputs) -> PlacementCrit
         return BatchMeanBaselineCritic()
     return LinkLoadLatencyCritic(
         build_latency_critic_problem_data(
-            case_directory=Path(str(inputs.settings["baseline_dir"])),
+            case_path=Path(str(inputs.settings[CASE_SETTING_KEY])),
+            group_id=read_requested_group_id(inputs.settings),
             tile_graph=inputs.environment.tile_graph,
             compute_tile_names_in_step_order=inputs.compute_tile_names_in_step_order,
             core_router_ids=inputs.environment.core_router_ids,
@@ -100,7 +101,7 @@ def build_sequential_update_rule(
     algorithm_name = choice.algorithm_name
     if algorithm_name == PRIOR_WORK_SEQUENTIAL_OPTIMIZER_NAME:
         axis_actor = SequentialActorAxisProbabilities(actor)
-        sample_batch = SequentialSamplerWithAxisCells(axis_actor).sample_batch
+        sample_batch = axis_actor.sample_batch_with_axis_cells
         return PriorWorkPerAxisUpdateRule(
             optimizer_name=PRIOR_WORK_SEQUENTIAL_OPTIMIZER_NAME,
             actor=axis_actor,

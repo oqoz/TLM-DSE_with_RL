@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -35,8 +34,6 @@ NO_ENTITY = -1
 NEVER_STAMPED = -1
 FLOW_SOURCE_ENTITY = 0
 FLOW_FIRST_DESTINATION = 1
-PACKET_PAYLOAD_BYTES = 512
-FLIT_PAYLOAD_BYTES = 32
 RECENCY_HALF_LIFE_SAMPLES = 640.0
 LINK_LOAD_HYPOTHESES = ((True, True), (True, False), (False, True), (False, False))
 LINK_LOAD_CRITIC_NAME = "link_load"
@@ -117,14 +114,6 @@ def all_rewards_equal(rewards: torch.Tensor) -> bool:
     return bool((rewards == rewards[0]).all())
 
 
-def flits_of_flow(byte_count: int) -> int:
-    packet_count = math.ceil(byte_count / PACKET_PAYLOAD_BYTES)
-    return sum(
-        math.ceil(min(PACKET_PAYLOAD_BYTES, byte_count - index * PACKET_PAYLOAD_BYTES) / FLIT_PAYLOAD_BYTES) + 1
-        for index in range(packet_count)
-    )
-
-
 @dataclass
 class LinkLoadCriticHistory:
     features_per_hypothesis: list[FloatArray] = field(default_factory=list)
@@ -136,13 +125,8 @@ class LinkLoadLatencyCritic:
         self.problem = problem
         self.sample_free_rollout = sample_free_rollout
         self.free_sample_count = LINK_LOAD_CRITIC_FREE_SAMPLE_COUNT
-        self.flow_info = np.ascontiguousarray(
-            np.concatenate([problem.flow_source_entity[:, None], problem.flow_destination_entities], axis=1),
-            dtype=np.int64,
-        )
-        self.flow_flits = np.asarray(
-            [flits_of_flow(int(byte_count)) for byte_count in problem.flow_bytes], dtype=np.int64
-        )
+        self.flow_info = problem.flow_source_and_destination_entities()
+        self.flow_flits = problem.flow_flit_counts()
         self.history = LinkLoadCriticHistory()
         self.posterior: HypothesisPosterior | None = None
         self.last_batch_statistics: dict[str, object] = {}
@@ -232,16 +216,16 @@ class LinkLoadLatencyCritic:
     def statistics(self) -> dict[str, object]:
         if self.posterior is None:
             return {"critic_ready": False}
-        best = int(np.argmax(self.posterior.probabilities))
+        best, top_probability, best_fit = self.posterior.most_probable_hypothesis()
         routes_x_first, shares_tree = LINK_LOAD_HYPOTHESES[best]
         return {
             "critic_ready": True,
             "critic_routes_x_before_y": routes_x_first,
             "critic_multicast_shares_tree_links": shares_tree,
-            "critic_top_probability": float(self.posterior.probabilities[best]),
-            "critic_slope": self.posterior.fits[best].slope,
-            "critic_intercept_ns": self.posterior.fits[best].intercept,
-            "critic_weighted_r_squared": self.posterior.fits[best].weighted_coefficient_of_determination,
+            "critic_top_probability": top_probability,
+            "critic_slope": best_fit.slope,
+            "critic_intercept_ns": best_fit.intercept,
+            "critic_weighted_r_squared": best_fit.weighted_coefficient_of_determination,
             **self.last_batch_statistics,
         }
 

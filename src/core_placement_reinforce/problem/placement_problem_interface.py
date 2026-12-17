@@ -1,23 +1,15 @@
 from __future__ import annotations
 
-import importlib
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
     from core_placement_reinforce.problem.problem_model import Hardware, LayerGroup
     from core_placement_reinforce.problem.tile_graph import TileGraph
-
-NETTLM_PROBLEM_SOURCE_MODULE = "core_placement_reinforce.problem.nettlm.nettlm_problem_source"
-SIMULATOR_IS_TRUSTED_SETTING_KEY = "trusted"
-DEFAULT_SIMULATOR_IS_TRUSTED = True
-MODE_SUPPORTED_BY_UNTRUSTED_SIMULATOR = "tlm"
-STOPS_ON_CACHE_MISS_SETTING_KEY = "cache_only"
-DEFAULT_STOPS_ON_CACHE_MISS = False
 
 
 @dataclass(frozen=True)
@@ -50,28 +42,12 @@ class PlacementEvaluator(Protocol):
 class PlacementProblemSource(Protocol):
     def hardware(self) -> Hardware: ...
 
-    def create_shared_evaluation_resources_before_parallel_runs(self) -> None: ...
-
     def layer_group(self) -> LayerGroup: ...
 
     def evaluator(
         self,
         *,
         tile_graph: TileGraph,
-        mode: str,
         timeout_seconds: float,
         scratch_directory: Path | None,
     ) -> PlacementEvaluator: ...
-
-
-def load_placement_problem_source(config: Mapping[str, object]) -> PlacementProblemSource:
-    try:
-        module = importlib.import_module(NETTLM_PROBLEM_SOURCE_MODULE)
-    except ModuleNotFoundError as error:
-        message = f"the NetTLM problem needs {NETTLM_PROBLEM_SOURCE_MODULE}, which is not in this checkout"
-        raise ModuleNotFoundError(message) from error
-    build_problem_source = cast(
-        "Callable[[Mapping[str, object]], PlacementProblemSource]",
-        module.build_nettlm_problem_source_from_config,
-    )
-    return build_problem_source(config)

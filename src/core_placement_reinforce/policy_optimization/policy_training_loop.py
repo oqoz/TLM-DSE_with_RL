@@ -216,6 +216,9 @@ class PolicyTrainingLoop:
         except Exception:
             logger.exception("%sepoch-end callback failed; training continues", self.context.log_prefix)
 
+    def export_training_log(self, training_log_path: Path) -> None:
+        self.history.export(training_log_path)
+
     def export_final_best(self) -> Path | None:
         return self.snapshot_writer.export_final_best()
 

@@ -1,20 +1,18 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
 
-from core_placement_reinforce.problem.nettlm.json_values import (
+from core_placement_reinforce.problem.tlm_simulator.case_reader import read_case_layer_group, select_case_layer_group
+from core_placement_reinforce.problem.tlm_simulator.json_values import (
+    as_float,
     as_integer,
     as_json_array,
     as_json_object,
     read_json_object_file,
-)
-from core_placement_reinforce.problem.nettlm.preset_case_reader import (
-    preset_case_paths,
-    read_group_key_of_layer_group,
-    read_layer_group,
 )
 from core_placement_reinforce.problem.traffic_plan import plan_traffic
 
@@ -27,24 +25,28 @@ if TYPE_CHECKING:
     from core_placement_reinforce.problem.tile_graph import TileGraph
     from core_placement_reinforce.problem.traffic_plan import TrafficPlan
 
-PICOSECONDS_PER_TIME_UNIT = {"ps": 1.0, "ns": 1.0e3, "us": 1.0e6, "ms": 1.0e9, "s": 1.0e12}
+PICOSECONDS_PER_NANOSECOND = 1000.0
 DEFAULT_MAC_UNITS_PER_CORE = 1024
+DEFAULT_BODY_FLITS_PER_PACKET = 16
+FLIT_PAYLOAD_BYTES = 32
 NO_ENTITY = -1
-DRAM_COMPONENT_TYPE = "dram"
-NOC_CLOCK_KEY = "noc_clk_period"
-NOP_CLOCK_KEY = "nop_clk_period"
-CORE_CLOCK_KEY = "core_clk_period"
-DRAM_CLOCK_KEY = "dram_clk_period"
+NOC_CLOCK_KEY = "noc"
+NOP_CLOCK_KEY = "nop"
+CORE_CLOCK_KEY = "core"
+DRAM_CLOCK_KEY = "dram"
 
 
-def parse_clock_period_ps(text: str) -> int:
-    stripped_text = text.strip()
-    for unit in ("ps", "ns", "us", "ms", "s"):
-        if stripped_text.endswith(unit):
-            nanoseconds = float(stripped_text.removesuffix(unit).strip()) * PICOSECONDS_PER_TIME_UNIT[unit] / 1.0e3
-            return int(nanoseconds * 1000.0 + 0.5)
-    message = f"invalid clock period: {text!r}"
-    raise ValueError(message)
+def nanoseconds_to_picoseconds(nanoseconds: float) -> int:
+    return int(nanoseconds * PICOSECONDS_PER_NANOSECOND + 0.5)
+
+
+def flits_of_flow(byte_count: int, body_flits_per_packet: int) -> int:
+    packet_payload_bytes = body_flits_per_packet * FLIT_PAYLOAD_BYTES
+    packet_count = math.ceil(byte_count / packet_payload_bytes)
+    return sum(
+        math.ceil(min(packet_payload_bytes, byte_count - index * packet_payload_bytes) / FLIT_PAYLOAD_BYTES) + 1
+        for index in range(packet_count)
+    )
 
 
 def compute_delay_ps(operation_count: int, core_period_ps: int, mac_units_per_core: int) -> int:
@@ -70,10 +72,23 @@ class LatencyCriticProblemData:
     flow_destination_entities: npt.NDArray[np.int64]
     flow_bytes: npt.NDArray[np.int64]
     core_router_ids: npt.NDArray[np.int64]
+    body_flits_per_packet: int
 
     @property
     def router_count(self) -> int:
         return self.grid_column_count * self.grid_row_count
+
+    def flow_flit_counts(self) -> npt.NDArray[np.int64]:
+        return np.asarray(
+            [flits_of_flow(int(byte_count), self.body_flits_per_packet) for byte_count in self.flow_bytes],
+            dtype=np.int64,
+        )
+
+    def flow_source_and_destination_entities(self) -> npt.NDArray[np.int64]:
+        return np.ascontiguousarray(
+            np.concatenate([self.flow_source_entity[:, None], self.flow_destination_entities], axis=1),
+            dtype=np.int64,
+        )
 
     def entity_routers_for_core_action_indices(
         self, core_action_indices: npt.NDArray[np.int64]
@@ -101,28 +116,29 @@ class HardwareDescription:
     chiplet_row_of_y: npt.NDArray[np.int64]
     clock_periods_ps: dict[str, int]
     mac_units_per_core: int
+    body_flits_per_packet: int
 
 
 def read_hardware_description(hardware_data: dict[str, object]) -> HardwareDescription:
-    grid = as_json_object(hardware_data["grid_config"])
-    grid_column_count = as_integer(grid["grid_x"])
-    grid_row_count = as_integer(grid["grid_y"])
-    component_types = [
-        str(as_json_object(component)["type"]) for component in as_json_array(hardware_data["component_mapping"])
-    ][: grid_column_count * grid_row_count]
-    timing = as_json_object(hardware_data["timing_config"])
-    chiplets = as_json_object(hardware_data["chiplet_config"])
-    core_configuration = as_json_object(hardware_data.get("core_config", {}))
+    cut = as_json_object(hardware_data["cut"])
+    chiplet_widths = [as_integer(width) for width in as_json_array(cut["x"])]
+    chiplet_heights = [as_integer(height) for height in as_json_array(cut["y"])]
+    router_is_dram = np.zeros(sum(chiplet_widths) * sum(chiplet_heights), dtype=np.bool_)
+    router_is_dram[
+        [as_integer(router_id) for router_id in as_json_array(as_json_object(hardware_data["mapping"])["dram"])]
+    ] = True
     return HardwareDescription(
-        grid_column_count=grid_column_count,
-        grid_row_count=grid_row_count,
-        router_is_dram=np.asarray([kind == DRAM_COMPONENT_TYPE for kind in component_types], dtype=np.bool_),
-        chiplet_column_of_x=chiplet_index_of_each_cell(
-            [as_integer(width) for width in as_json_array(chiplets["cut_x"])]
-        ),
-        chiplet_row_of_y=chiplet_index_of_each_cell([as_integer(width) for width in as_json_array(chiplets["cut_y"])]),
-        clock_periods_ps={name: parse_clock_period_ps(str(value)) for name, value in timing.items()},
-        mac_units_per_core=as_integer(core_configuration.get("num_mac_units_per_core", DEFAULT_MAC_UNITS_PER_CORE)),
+        grid_column_count=sum(chiplet_widths),
+        grid_row_count=sum(chiplet_heights),
+        router_is_dram=router_is_dram,
+        chiplet_column_of_x=chiplet_index_of_each_cell(chiplet_widths),
+        chiplet_row_of_y=chiplet_index_of_each_cell(chiplet_heights),
+        clock_periods_ps={
+            name: nanoseconds_to_picoseconds(as_float(period_ns))
+            for name, period_ns in as_json_object(hardware_data["clock_period_ns"]).items()
+        },
+        mac_units_per_core=as_integer(hardware_data.get("mac_units_per_core", DEFAULT_MAC_UNITS_PER_CORE)),
+        body_flits_per_packet=as_integer(hardware_data.get("body_flit", DEFAULT_BODY_FLITS_PER_PACKET)),
     )
 
 
@@ -187,21 +203,15 @@ def flows_grouped_by_source_entity(
 
 def build_latency_critic_problem_data(
     *,
-    case_directory: Path,
+    case_path: Path,
+    group_id: str | None,
     tile_graph: TileGraph,
     compute_tile_names_in_step_order: Sequence[str],
     core_router_ids: Sequence[int],
 ) -> LatencyCriticProblemData:
-    case_paths = preset_case_paths(case_directory)
-    layer_group_data = read_json_object_file(case_paths.layer_group_path)
-    plan = plan_traffic(
-        read_layer_group(
-            layer_group_data,
-            read_json_object_file(case_paths.lp_sm_path),
-            read_group_key_of_layer_group(layer_group_data),
-        )
-    )
-    hardware = read_hardware_description(read_json_object_file(case_paths.hardware_path))
+    case_data = read_json_object_file(case_path)
+    plan = plan_traffic(read_case_layer_group(select_case_layer_group(case_data, group_id)))
+    hardware = read_hardware_description(as_json_object(case_data["hardware"]))
     entity_by_router, fixed_routers = entity_index_by_router(plan, tile_graph, compute_tile_names_in_step_order)
     source_entities, destination_entities, byte_counts = flows_grouped_by_source_entity(plan, entity_by_router)
     return LatencyCriticProblemData(
@@ -221,4 +231,5 @@ def build_latency_critic_problem_data(
         flow_destination_entities=destination_entities,
         flow_bytes=byte_counts,
         core_router_ids=np.asarray([int(router_id) for router_id in core_router_ids], dtype=np.int64),
+        body_flits_per_packet=hardware.body_flits_per_packet,
     )

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 
@@ -116,7 +116,9 @@ def evaluated_rows_mean(values: torch.Tensor, samples: CriticSamples) -> float:
     return float(values[: samples.evaluated_sample_count].detach().mean())
 
 
-class GroupRelativePolicyOptimizationRule:
+class ClipEpsilonUpdateRuleBase:
+    optimizer_name: ClassVar[str]
+
     def __init__(self, actor: SequentialMaskedActor, settings: Mapping[str, object], critic: PlacementCritic) -> None:
         self.actor = actor
         self.critic = critic
@@ -131,7 +133,7 @@ class GroupRelativePolicyOptimizationRule:
 
     def training_meta(self) -> dict[str, object]:
         return {
-            "optimizer": "grpo",
+            "optimizer": self.optimizer_name,
             "lr": self.step_optimizer_settings.learning_rate,
             "momentum": self.step_optimizer_settings.momentum,
             "clip_eps": self.clip_epsilon,
@@ -143,6 +145,17 @@ class GroupRelativePolicyOptimizationRule:
 
     def sample_rollout_batch(self, batch_size: int) -> RolloutBatch:
         return self.actor.sample_batch(batch_size)
+
+    def epoch_statistics(self) -> dict[str, object]:
+        return dict(self.last_update_statistics)
+
+    def epoch_log_tail(self, update_index: int, placement_counts: PlacementCountsByTileName) -> dict[str, object]:
+        del update_index
+        return distribution_and_placement_counts_tail(self.actor, placement_counts)
+
+
+class GroupRelativePolicyOptimizationRule(ClipEpsilonUpdateRuleBase):
+    optimizer_name = "grpo"
 
     def update(self, rollout: RolloutBatch, rewards: torch.Tensor) -> float:
         rollout, rewards = warn_and_drop_non_finite_rewards(rollout, rewards)
@@ -175,13 +188,6 @@ class GroupRelativePolicyOptimizationRule:
             **samples.critic_statistics,
         }
         return outcome.average_loss
-
-    def epoch_statistics(self) -> dict[str, object]:
-        return dict(self.last_update_statistics)
-
-    def epoch_log_tail(self, update_index: int, placement_counts: PlacementCountsByTileName) -> dict[str, object]:
-        del update_index
-        return distribution_and_placement_counts_tail(self.actor, placement_counts)
 
 
 class GroupSequencePolicyOptimizationRule:
@@ -299,33 +305,8 @@ class GroupSequencePolicyOptimizationRule:
         return distribution_and_placement_counts_tail(self.actor, placement_counts)
 
 
-class ProximalPolicyOptimizationRule:
-    def __init__(self, actor: SequentialMaskedActor, settings: Mapping[str, object], critic: PlacementCritic) -> None:
-        self.actor = actor
-        self.critic = critic
-        self.parameters = list(actor.parameters())
-        self.clip_epsilon = read_float_setting(settings, "clip_eps", DEFAULT_CLIP_EPSILON)
-        self.step_optimizer_settings = read_step_optimizer_settings(settings, DEFAULT_LEARNING_RATE)
-        self.inner_epoch_settings = read_inner_epoch_settings(settings, DEFAULT_INNER_EPOCH_COUNT)
-        self.step_optimizer = build_adam_step_optimizer(
-            self.parameters, self.step_optimizer_settings.learning_rate, self.step_optimizer_settings.momentum
-        )
-        self.last_update_statistics: dict[str, object] = {"approx_kl": 0.0, "ppo_epochs_run": 0}
-
-    def training_meta(self) -> dict[str, object]:
-        return {
-            "optimizer": "ppo",
-            "lr": self.step_optimizer_settings.learning_rate,
-            "momentum": self.step_optimizer_settings.momentum,
-            "clip_eps": self.clip_epsilon,
-            "ppo_epochs": self.inner_epoch_settings.inner_epoch_count,
-            "target_kl": self.inner_epoch_settings.target_kl,
-            "grad_clip_norm": self.inner_epoch_settings.gradient_clip_norm,
-            **self.critic.training_meta(),
-        }
-
-    def sample_rollout_batch(self, batch_size: int) -> RolloutBatch:
-        return self.actor.sample_batch(batch_size)
+class ProximalPolicyOptimizationRule(ClipEpsilonUpdateRuleBase):
+    optimizer_name = "ppo"
 
     def update(self, rollout: RolloutBatch, rewards: torch.Tensor) -> float:
         rollout, rewards = warn_and_drop_non_finite_rewards(rollout, rewards)
@@ -361,10 +342,3 @@ class ProximalPolicyOptimizationRule:
             **samples.critic_statistics,
         }
         return outcome.average_loss
-
-    def epoch_statistics(self) -> dict[str, object]:
-        return dict(self.last_update_statistics)
-
-    def epoch_log_tail(self, update_index: int, placement_counts: PlacementCountsByTileName) -> dict[str, object]:
-        del update_index
-        return distribution_and_placement_counts_tail(self.actor, placement_counts)

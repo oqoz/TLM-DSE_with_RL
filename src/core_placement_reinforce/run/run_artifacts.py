@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import shutil
@@ -14,7 +13,6 @@ if TYPE_CHECKING:
     from core_placement_reinforce.problem.tile_graph import TileGraph
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
-UNTRACKED_CODE_DIRECTORIES = (PROJECT_ROOT / "src" / "core_placement_reinforce" / "problem" / "nettlm",)
 GIT_TIMEOUT_SECONDS = 10
 
 
@@ -61,6 +59,11 @@ class RunSummary:
             "best_objective": self.best_objective,
         }
 
+    def existing_final_best_directory(self) -> Path | None:
+        if self.final_best_directory is None or not self.final_best_directory.exists():
+            return None
+        return self.final_best_directory
+
 
 @dataclass(frozen=True)
 class RunMetadataInputs:
@@ -105,16 +108,10 @@ def run_git_command(arguments: list[str]) -> str | None:
 
 
 def code_version() -> dict[str, object]:
-    digest = hashlib.sha256()
-    for root in UNTRACKED_CODE_DIRECTORIES:
-        for path in sorted(root.rglob("*.py")) if root.is_dir() else ():
-            digest.update(str(path.relative_to(PROJECT_ROOT)).encode())
-            digest.update(path.read_bytes())
     status = run_git_command(["status", "--porcelain", "--untracked-files=no"])
     return {
         "commit": run_git_command(["rev-parse", "HEAD"]),
         "tracked_changes": bool(status) if status is not None else None,
-        "untracked_code_sha256": digest.hexdigest(),
     }
 
 
@@ -193,12 +190,11 @@ def write_multi_run_summary(batch_root: Path, summaries: list[RunSummary]) -> Pa
 
 def save_global_best(batch_root: Path, summaries: list[RunSummary]) -> Path | None:
     best_summary = best_run_summary(summaries)
-    if best_summary is None or best_summary.final_best_directory is None:
-        return None
-    if not best_summary.final_best_directory.exists():
+    final_best_directory = None if best_summary is None else best_summary.existing_final_best_directory()
+    if final_best_directory is None:
         return None
     destination = batch_root / "global_best"
     if destination.exists():
         shutil.rmtree(destination)
-    shutil.copytree(best_summary.final_best_directory, destination)
+    shutil.copytree(final_best_directory, destination)
     return destination

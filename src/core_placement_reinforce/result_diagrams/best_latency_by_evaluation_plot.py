@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import matplotlib as mpl
 import orjson
@@ -16,8 +16,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from matplotlib.axes import Axes
-
-    from core_placement_reinforce.run.run_artifacts import RunSummary
 
 BEST_LATENCY_BY_EVALUATION_SVG_FILE_NAME = "best_latency_by_evaluation.svg"
 FIGURE_SIZE_INCHES = (16.0, 9.0)
@@ -36,6 +34,17 @@ IMPROVEMENT_LABEL_OFFSET_POINTS = (3.0, 3.0)
 RUN_LEGEND_FONT_SIZE_POINTS = 7.0
 
 
+class RunWithTrainingLog(Protocol):
+    @property
+    def run_index(self) -> int: ...
+
+    @property
+    def seed(self) -> int: ...
+
+    @property
+    def run_directory(self) -> Path: ...
+
+
 @dataclass(frozen=True)
 class BestLatencyImprovement:
     evaluation_count: int
@@ -50,7 +59,7 @@ class RunBestLatencyTrace:
     final_evaluation_count: int
 
 
-def read_run_best_latency_trace(run_summary: RunSummary) -> RunBestLatencyTrace | None:
+def read_run_best_latency_trace(run_summary: RunWithTrainingLog) -> RunBestLatencyTrace | None:
     training_log_path = run_summary.run_directory / TRAINING_LOG_FILE_NAME
     if not training_log_path.exists():
         return None
@@ -186,7 +195,7 @@ def build_best_latency_by_evaluation_figure(traces: Sequence[RunBestLatencyTrace
     return figure
 
 
-def write_best_latency_by_evaluation_svg(batch_root: Path, run_summaries: Sequence[RunSummary]) -> Path | None:
+def write_best_latency_by_evaluation_svg(batch_root: Path, run_summaries: Sequence[RunWithTrainingLog]) -> Path | None:
     traces = [trace for run_summary in run_summaries if (trace := read_run_best_latency_trace(run_summary)) is not None]
     if not traces:
         return None

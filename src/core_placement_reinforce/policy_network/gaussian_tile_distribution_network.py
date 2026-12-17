@@ -81,7 +81,10 @@ class RouterScoringNetwork(nn.Module):
         self.tile_distribution_network = tile_distribution_network
         self.register_buffer("router_coordinates", router_coordinates)
 
+    def compute_tile_distribution(self, tile_features: torch.Tensor) -> torch.distributions.Normal:
+        return self.tile_distribution_network.compute_tile_distribution(tile_features)
+
     def compute_router_log_density_matrix(self, tile_features: torch.Tensor) -> torch.Tensor:
-        distribution = self.tile_distribution_network.compute_tile_distribution(tile_features)
+        distribution = self.compute_tile_distribution(tile_features)
         log_density_per_axis = cast("torch.Tensor", distribution.log_prob(self.router_coordinates.unsqueeze(1)))
         return log_density_per_axis.sum(-1).T

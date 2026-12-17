@@ -32,6 +32,10 @@ class HypothesisPosterior:
         calibrated = slopes[:, None] * simulated_latencies + intercepts[:, None]
         return (self.probabilities[:, None] * calibrated).sum(axis=0)
 
+    def most_probable_hypothesis(self) -> tuple[int, float, CalibratedHypothesisFit]:
+        index = int(np.argmax(self.probabilities))
+        return index, float(self.probabilities[index]), self.fits[index]
+
 
 def weighted_linear_fit(
     simulated: npt.NDArray[np.float64], measured: npt.NDArray[np.float64], weights: npt.NDArray[np.float64]

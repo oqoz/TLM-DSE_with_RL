@@ -13,11 +13,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_CONFIG_FILE_NAME = "config.yaml"
 ALLOWED_CONFIG_KEYS = frozenset(
     {
-        "baseline_dir",
+        "case",
+        "group",
         "binary_path",
-        "trusted",
-        "cache_only",
-        "sim_mode",
         "output_dir",
         "seed",
         "runs",
@@ -41,7 +39,7 @@ ALLOWED_CONFIG_KEYS = frozenset(
         "sim_timeout",
     }
 )
-PATH_CONFIG_KEYS = ("baseline_dir", "binary_path", "output_dir")
+PATH_CONFIG_KEYS = ("case", "binary_path", "output_dir")
 
 
 def default_config_path() -> Path:
